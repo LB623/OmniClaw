@@ -99,7 +99,6 @@ async def async_main():
 
     async with AsyncSqliteSaver.from_conn_string(DB_PATH) as memory:
         app = create_agent_app(provider_name=current_provider, model_name=current_model, checkpointer=memory)
-        config = {"configurable": {"thread_id": "local_geek_master"}}
 
         class SpinnerState:
             action_words = [
@@ -124,6 +123,8 @@ async def async_main():
             tool_msg = ""
 
         spinner = SpinnerState()
+
+        config = {"configurable": {"thread_id": "local_geek_master"}}
 
 
         def get_bottom_toolbar():
@@ -164,28 +165,70 @@ async def async_main():
                 try:
                     async for event in app.astream(inputs, config=config, stream_mode="updates"):
                         for node_name, node_data in event.items():
-                            if node_name == "agent":
-                                last_msg = node_data["messages"][-1]
+                            if node_name == "supervisor":
+                                msgs = node_data.get("messages", [])
+                                if not msgs:
+                                    continue
 
-                                if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
-                                    for tc in last_msg.tool_calls:
-                                        spinner.is_tool_calling = True
-                                        spinner.tool_msg = f"唤醒内置工具 : {tc['name']}..."
-                                        cprint(f"  ●\033[38;5;51m Tool Call: \033[0m{tc['name']}")
-                                        cprint('')
-
-                                elif last_msg.content:
+                                # Check for direct response from supervisor (fallback/error only)
+                                direct_msgs = [m for m in msgs
+                                    if hasattr(m, "content") and m.content
+                                    and "[Supervisor" not in str(m.content)]
+                                if direct_msgs:
                                     spinner.is_spinning = False
+                                    for dm in direct_msgs:
+                                        cprint(f"  \033[38;5;141m❯\033[0m \033[38;5;250m{dm.content.strip()}\033[0m")
+                                    continue
 
-                                    lines = last_msg.content.strip().split('\n')
-                                    if lines:
-                                        formatted_out = f"  \033[38;5;141m❯\033[0m \033[38;5;250m{lines[0]}"
-                                        for line in lines[1:]:
-                                            formatted_out += f"\n    {line}"
-                                        formatted_out += "\033[0m"
-                                        cprint(formatted_out)
+                                # Routing spinner
+                                last_msg = msgs[-1]
+                                content = getattr(last_msg, "content", "")
+                                if content and "[Supervisor" in str(content):
+                                    if "FINISH" in str(content):
+                                        spinner.is_spinning = False
+                                    else:
+                                        if "coder" in str(content):
+                                            spinner.tool_msg = "Supervisor → Coder"
+                                        elif "researcher" in str(content):
+                                            spinner.tool_msg = "Supervisor → Researcher"
+                                        elif "general" in str(content):
+                                            spinner.tool_msg = "Supervisor → General"
+                                        spinner.is_tool_calling = True
 
-                            elif node_name != "agent":
+                            elif node_name in ("coder", "researcher", "general"):
+                                msgs = node_data.get("messages", [])
+                                if not msgs:
+                                    continue
+
+                                # Check all recent messages for tool calls
+                                has_tool_calls = False
+                                for msg in msgs:
+                                    if hasattr(msg, "tool_calls") and msg.tool_calls:
+                                        has_tool_calls = True
+                                        for tc in msg.tool_calls:
+                                            spinner.is_tool_calling = True
+                                            spinner.tool_msg = f"[{node_name}] {tc['name']}..."
+                                            cprint(f"  ●\033[38;5;51m [{node_name}] Tool Call: \033[0m{tc['name']}")
+                                            cprint('')
+
+                                # Show final text response (skip supervisor routing messages)
+                                if not has_tool_calls:
+                                    user_visible = [m for m in msgs
+                                        if hasattr(m, "content") and m.content
+                                        and "[Supervisor" not in str(m.content)]
+                                    if user_visible:
+                                        last_msg = user_visible[-1]
+                                        spinner.is_spinning = False
+
+                                        lines = last_msg.content.strip().split('\n')
+                                        if lines:
+                                            formatted_out = f"  \033[38;5;141m❯\033[0m \033[38;5;250m{lines[0]}"
+                                            for line in lines[1:]:
+                                                formatted_out += f"\n    {line}"
+                                            formatted_out += "\033[0m"
+                                            cprint(formatted_out)
+
+                            elif node_name == "tools":
                                 spinner.is_tool_calling = False
 
                 except Exception as e:

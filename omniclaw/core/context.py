@@ -5,6 +5,8 @@ from langgraph.graph.message import add_messages
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     summary: str
+    next_worker: str
+    loop_count: int
 
 def trim_context_messages(messages: list[BaseMessage], trigger_turns: int = 8, keep_turns: int = 4) -> tuple[list[BaseMessage], list[BaseMessage]]:
     first_system = next((m for m in messages if isinstance(m, SystemMessage)), None)

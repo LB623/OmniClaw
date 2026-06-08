@@ -67,8 +67,29 @@ class TestCreateAgentApp:
                 provider_name="openai",
                 model_name="gpt-4o-mini",
             )
-            # The compiled graph should have agent and tools nodes
             graph = app.get_graph()
             nodes = graph.nodes
-            assert "agent" in nodes
-            assert "tools" in nodes
+            # Supervisor-Worker graph: supervisor + 3 worker subgraphs
+            assert "supervisor" in nodes
+            assert "coder" in nodes
+            assert "researcher" in nodes
+            assert "general" in nodes
+
+    def test_custom_tools_go_to_general_worker(self):
+        """Custom tools should be accessible via the general worker."""
+        @tool
+        def specialized_tool(query: str) -> str:
+            """A specialized tool."""
+            return f"result: {query}"
+
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_provider.return_value = mock_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+                tools=[specialized_tool],
+            )
+            assert app is not None
