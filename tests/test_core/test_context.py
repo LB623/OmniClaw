@@ -1,0 +1,130 @@
+"""
+Tests for context trimming — the sliding window context management.
+"""
+from langchain_core.messages import (
+    SystemMessage,
+    HumanMessage,
+    AIMessage,
+    ToolMessage,
+)
+
+from omniclaw.core.context import trim_context_messages, AgentState
+
+
+def _make_human(text="hello"):
+    return HumanMessage(content=text)
+
+
+def _make_ai(text="ok"):
+    return AIMessage(content=text)
+
+
+def _make_tool(text="result", tool_call_id="tc1", name="test_tool"):
+    return ToolMessage(content=text, tool_call_id=tool_call_id, name=name)
+
+
+class TestTrimContextMessages:
+    def test_below_trigger_returns_all(self):
+        msgs = [_make_human("q1"), _make_ai("a1"), _make_human("q2"), _make_ai("a2")]
+        final, discarded = trim_context_messages(msgs, trigger_turns=10, keep_turns=5)
+        assert len(final) == 4
+        assert len(discarded) == 0
+
+    def test_at_trigger_but_not_above(self):
+        # trigger=3, we have exactly 3 turns -> no trim
+        msgs = [
+            _make_human("q1"), _make_ai("a1"),
+            _make_human("q2"), _make_ai("a2"),
+            _make_human("q3"), _make_ai("a3"),
+        ]
+        final, discarded = trim_context_messages(msgs, trigger_turns=3, keep_turns=2)
+        # total_turns=3, which is not < trigger_turns(3), so it trims
+        # keep_turns=2, so keeps last 2 turns (4 msgs)
+        assert len(final) == 4
+        assert len(discarded) == 2  # first turn discarded
+
+    def test_above_trigger_trims_oldest(self):
+        # 5 turns, trigger=3, keep=2 -> trim 3 oldest, keep 2 newest
+        msgs = []
+        for i in range(5):
+            msgs.append(_make_human(f"q{i}"))
+            msgs.append(_make_ai(f"a{i}"))
+
+        final, discarded = trim_context_messages(msgs, trigger_turns=3, keep_turns=2)
+        assert len(final) == 4  # 2 turns * 2 msgs each
+        assert len(discarded) == 6  # 3 turns * 2 msgs each
+        # Newest messages preserved
+        assert "q4" in final[-2].content
+        assert "a4" in final[-1].content
+
+    def test_preserves_system_message(self):
+        sys_msg = SystemMessage(content="system prompt")
+        msgs = [sys_msg]
+        for i in range(6):
+            msgs.extend([_make_human(f"q{i}"), _make_ai(f"a{i}")])
+        final, discarded = trim_context_messages(msgs, trigger_turns=3, keep_turns=2)
+        assert final[0].type == "system"
+        assert final[0].content == "system prompt"
+
+    def test_system_message_not_in_discarded(self):
+        sys_msg = SystemMessage(content="system prompt")
+        msgs = [sys_msg]
+        for i in range(6):
+            msgs.extend([_make_human(f"q{i}"), _make_ai(f"a{i}")])
+        final, discarded = trim_context_messages(msgs, trigger_turns=3, keep_turns=2)
+        for m in discarded:
+            assert m.type != "system"
+
+    def test_empty_messages(self):
+        final, discarded = trim_context_messages([], trigger_turns=5, keep_turns=2)
+        assert final == []
+        assert discarded == []
+
+    def test_only_system_message(self):
+        sys_msg = SystemMessage(content="sys only")
+        final, discarded = trim_context_messages([sys_msg])
+        assert len(final) == 1
+        assert final[0].content == "sys only"
+
+    def test_turns_with_tool_messages(self):
+        """Each turn: Human -> AI(with tool_call) -> ToolMessage"""
+        msgs = []
+        for i in range(5):
+            msgs.append(_make_human(f"q{i}"))
+            msgs.append(_make_ai(f"thinking {i}"))
+            msgs.append(_make_tool(f"result {i}", tool_call_id=f"tc{i}"))
+
+        final, discarded = trim_context_messages(msgs, trigger_turns=3, keep_turns=2)
+        # 2 turns kept, each has 3 msgs
+        assert len(final) == 6
+        # The last human should be q4
+        assert "q4" in final[-3].content
+
+    def test_partial_turn_not_lost(self):
+        """If the last message is not Human, the incomplete turn is still kept."""
+        msgs = [
+            _make_human("q1"), _make_ai("a1"),
+            _make_human("q2"),  # incomplete turn
+        ]
+        final, discarded = trim_context_messages(msgs, trigger_turns=1, keep_turns=1)
+        # The incomplete turn q2 should be in final
+        assert any("q2" in m.content for m in final if hasattr(m, "content"))
+
+
+class TestAgentState:
+    def test_initial_state(self):
+        state: AgentState = {
+            "messages": [],
+            "summary": "",
+        }
+        assert state["messages"] == []
+        assert state["summary"] == ""
+
+    def test_state_with_messages(self):
+        msgs = [HumanMessage(content="hello")]
+        state: AgentState = {
+            "messages": msgs,
+            "summary": "previous summary",
+        }
+        assert len(state["messages"]) == 1
+        assert state["summary"] == "previous summary"
