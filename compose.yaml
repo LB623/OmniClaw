@@ -1,0 +1,31 @@
+services:
+  omniclaw:
+    image: omniclaw:local
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - .env
+    environment:
+      OMNICLAW_WORKSPACE: /data/workspace
+      TZ: Asia/Shanghai
+    stdin_open: true
+    tty: true
+    volumes:
+      - omniclaw_workspace:/data/workspace
+      - omniclaw_logs:/app/logs
+
+  test:
+    image: omniclaw:test
+    build:
+      context: .
+      target: test
+    environment:
+      OMNICLAW_WORKSPACE: /tmp/omniclaw-test
+      TZ: Asia/Shanghai
+    tmpfs:
+      - /tmp/omniclaw-test
+
+volumes:
+  omniclaw_workspace:
+  omniclaw_logs:

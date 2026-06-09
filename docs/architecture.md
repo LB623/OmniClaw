@@ -1,126 +1,119 @@
-# OmniClaw Architecture
+# OmniClaw 架构设计
 
-## Overview
+## 概述
 
-OmniClaw is a tool-augmented AI agent with a REPL interface. The current architecture is a single-agent LangGraph StateGraph. The planned evolution is toward a Supervisor-Worker multi-agent system.
+OmniClaw 是一个基于 Supervisor-Worker 模式的多智能体 AI 终端。当前架构使用 LangGraph 嵌套子图实现多 Agent 协作。
 
-## Current Architecture (v1 — Single Agent)
+## 当前架构 (v2 — Supervisor-Worker 多智能体)
 
-### Agent Graph
+### 顶层图
 
 ```
-START → [agent] ──(has tool_calls?)──→ [tools] → [agent]
-              \                            /
-               └──────(no)──→ END ←───────┘
+START → [supervisor] ──路由决策──→ [coder]       ──┐
+                ↑                    [researcher] ──┤
+                │                    [general]    ──┤
+                │                                   │
+                └─────── Worker 返回结果 ←──────────┘
+                             ↓
+                        FINISH → END
 ```
 
-Two nodes, one conditional edge:
+- 5 个节点，1 条条件边，3 条回环边
+- Supervisor 是唯一的入口和决策点
+- 每个 Worker 是独立编译的子图（agent + tools 双节点闭环）
+- Worker 完成后回到 Supervisor，由 Supervisor 决定下一步或 FINISH
 
-1. **agent** — The core "brain" node. Receives the full message history, runs it through the LLM (with bound tools), and returns either a text response or tool call requests.
-2. **tools** — Executes tool calls via LangGraph's `ToolNode`, returns results back to `agent`.
+### Supervisor
 
-The `tools_condition` function (LangGraph prebuilt) routes: tool calls → `tools`, plain text → `END`.
+- 使用 `with_structured_output(RouterDecision)` 强约束 LLM 输出
+- 路由决策包含：下一个 Worker 名称、推理过程、任务指令
+- 内置死循环保护：连续 3 次派发同一 Worker 自动 FINISH
+- 负责上下文修剪、用户画像注入、审计日志记录
 
 ### AgentState
 
 ```python
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]  # LangGraph reducer
-    summary: str                                           # Compressed context
+    summary: str                                           # 压缩的上下文摘要
+    next_worker: str                                       # 当前路由目标 Worker
+    loop_count: int                                        # 连续派发同一 Worker 计数
 ```
 
-The `add_messages` reducer auto-appends messages and deduplicates by ID.
+`add_messages` reducer 自动追加消息并按 ID 去重。`next_worker` 和 `loop_count` 是 Supervisor 内部使用的路由状态字段。
 
-### Context Window Management
+### Worker 子图
 
-- Messages are grouped into "turns" (one `HumanMessage` → next `HumanMessage`)
-- When `total_turns >= trigger_turns` (default 40), the oldest turns are discarded
-- Discarded turns are summarized via LLM into a <150 char summary stored in `state["summary"]`
-- Old messages are physically removed from LangGraph state via `RemoveMessage`
+每个 Worker 是独立的 `StateGraph`（agent + tools 双节点）：
 
-### Tool System
+```
+START → [agent] ──(有 tool_calls?)──→ [tools] → [agent]
+              \                            /
+               └────────(无)──→ END ←──────┘
+```
 
-12 built-in tools organized into categories:
+- `agent` 节点：绑定 Worker 专属工具，调用 LLM
+- `tools` 节点：LangGraph `ToolNode` 执行工具调用
+- `tools_condition` 自动路由：有 tool_calls → 继续调用工具，无 → 返回父图
+- 返回父图前清理中间 `ToolMessage` 和带 `tool_calls` 的 `AIMessage`（RemoveMessage），保持状态隔离
 
-| Category | Tools |
-|----------|-------|
-| **Sandbox I/O** | `list_office_files`, `read_office_file`, `write_office_file`, `execute_office_shell` |
-| **Memory** | `save_user_profile` |
-| **Task Scheduling** | `schedule_task`, `list_scheduled_tasks`, `delete_scheduled_task`, `modify_scheduled_task` |
-| **Utility** | `calculator`, `get_current_time` |
-| **System** | `get_system_model_info` |
+### 工具分区
 
-**External Skills**: Lazily loaded from `workspace/office/skills/` directories. Each skill has a `SKILL.md` with metadata. Skills follow a two-phase pattern: `mode='help'` (read manual) → `mode='run'` (execute).
+| Worker | 分配工具 | 职责 |
+|--------|---------|------|
+| **Coder** | `execute_office_shell`, `write_office_file`, `read_office_file`, `list_office_files` | 编写代码、执行命令、文件操作 |
+| **Researcher** | `read_office_file`, `list_office_files` | 只读角色，查找、分析文件 |
+| **General** | `calculator`, `get_current_time`, `save_user_profile`, 定时任务工具, 动态技能 | 计算、记忆管理、任务调度 |
 
-### Sandbox Security
+### Worker 系统提示
 
-All file I/O and shell execution is confined to `workspace/office/`. Shell commands are filtered against 5 dangerous patterns:
-- `..` (parent traversal)
-- Absolute paths (`/` on Unix, `\` and `C:` on Windows)
-- Home directory shortcuts (`~`)
+每个 Worker 有角色特定的系统提示（`WORKER_SYSTEM_PROMPTS`）：
+- **Coder**：强调沙盒约束、多步调试循环
+- **Researcher**：强调只读限制、不能修改文件
+- **General**：强调精确执行指令、简洁汇报
 
-### LLM Provider Layer
+### 上下文窗口管理
 
-Factory pattern in `provider.py` supports:
-- OpenAI-compatible (OpenAI, Alibaba, Tencent, Zhipu.AI, custom)
+- 消息按 "轮次" 分组（一个 `HumanMessage` 到下一个 `HumanMessage`）
+- `total_turns >= trigger_turns`（默认 40）时，丢弃最旧的轮次
+- 丢弃的消息通过 LLM 摘要压缩为 <150 字的 `summary` 存储
+- 旧消息通过 `RemoveMessage` 从 LangGraph 状态中物理删除
+
+### 沙盒安全
+
+所有文件 I/O 和 Shell 执行限制在 `workspace/office/` 内。命令过滤包括：
+- `..`（父目录穿越）
+- 绝对路径（Unix `/`、Windows `\` 和 `C:`）
+- 家目录快捷方式（`~`）
+
+### LLM 提供商层
+
+`provider.py` 工厂模式支持：
+- OpenAI 兼容（OpenAI、阿里云、腾讯云、Z.AI 等）
 - Anthropic
-- Ollama (local)
+- Ollama（本地）
 
-Selection is via `DEFAULT_PROVIDER` + `DEFAULT_MODEL` env vars.
+通过 `DEFAULT_PROVIDER` + `DEFAULT_MODEL` 环境变量选择。
 
-### Persistence & Logging
+### 持久化与日志
 
-- **SQLite Checkpointing**: LangGraph state is persisted via `langgraph-checkpoint-sqlite` with `AsyncSqliteSaver`. Enables conversation continuity across REPL restarts.
-- **JSONL Audit Logger**: Singleton + background daemon thread. Logs events: `llm_input`, `tool_call`, `tool_result`, `ai_message`. Viewable via `omniclaw monitor`.
+- **SQLite Checkpointing**：通过 `langgraph-checkpoint-sqlite` + `AsyncSqliteSaver` 持久化 LangGraph 状态，REPL 重启后可恢复对话
+- **JSONL 审计日志**：单例 + 后台守护线程，记录事件包括 `llm_input`、`tool_call`、`tool_result`、`ai_message`、`system_action`，通过 `omniclaw monitor` 实时查看
 
-### REPL (entry/main.py)
+### REPL（entry/main.py）
 
-- `prompt_toolkit`-based async REPL
-- User input → `asyncio.Queue` → agent worker → `app.astream()` streaming
-- Background heartbeat coroutine checks scheduled tasks every 10s
-- Live spinner with tool call visualization
-
----
-
-## Planned Architecture (v2 — Supervisor-Worker Multi-Agent)
-
-```
-User Input → Supervisor ──decides──→ Coder Worker ──result──┐
-                ↑                    (sandbox tools)         │
-                │                    Researcher Worker ──────┤
-                │                    (read/search tools)     │
-                │                    General Worker ─────────┘
-                │                    (calc/memory/skills)
-                └──────── results → decide: delegate again or respond → END
-```
-
-### Design Principles
-
-1. **Supervisor as Router**: The supervisor is a dedicated agent that interprets user intent and delegates to the appropriate worker. It does not execute tools directly — it manages workflow.
-2. **Workers as Specialized Agents**: Each worker is a self-contained agent loop (agent + tools). A worker receives a task, executes it (possibly with multiple tool calls), and returns a result.
-3. **Tool Partitioning**: Tools are assigned to the worker best suited for them, reducing the tool selection space for each agent.
-
-### Workers
-
-| Worker | Assigned Tools | Responsibility |
-|--------|---------------|----------------|
-| **Coder** | `execute_office_shell`, `write_office_file`, `read_office_file`, `list_office_files` | Write/run code, file operations |
-| **Researcher** | `read_office_file`, `list_office_files` | Read files, gather information |
-| **General** | `calculator`, `get_current_time`, `save_user_profile`, task scheduling, dynamic skills | Calculations, memory, reminders |
-
-### Implementation Plan
-
-1. Partition tools into worker-specific sets
-2. Create a worker subgraph factory (reuse the single-agent pattern)
-3. Build the supervisor node with routing logic
-4. Wire into a parent StateGraph with supervisor → workers → supervisor routing
-5. Update REPL streaming to handle multi-node output
+- 基于 `prompt_toolkit` 的异步 REPL
+- 用户输入 → `asyncio.Queue` → agent worker → `app.astream()` 流式输出
+- 后台 `pacemaker_loop` 协程每 10s 检查定时任务
+- 动态 spinner 显示 Supervisor 路由信息和 Worker 工具调用
 
 ---
 
-## Key Design Decisions
+## 关键设计决策
 
-- **LangGraph over custom loop**: Leverages LangGraph's built-in checkpointing, streaming, and state management. These would require significant reimplementation.
-- **Supervisor-Worker over Peer-to-Peer**: Clear routing semantics, easier to debug, better interview narrative.
-- **Tool partitioning over shared tools**: Reduces the tool selection space for each worker, improving reliability.
-- **Python 3.11+**: Modern type hints and performance improvements.
+- **LangGraph 而非自定义循环**：利用 LangGraph 内置的 checkpointing、streaming 和状态管理
+- **Supervisor-Worker 而非 Peer-to-Peer**：路由语义清晰，易于调试，面试叙述更清晰
+- **工具分区而非共享**：减少每个 Worker 的工具选择空间，提高 LLM 决策可靠性
+- **结构化输出路由**：`with_structured_output(RouterDecision)` 保证 Supervisor 输出格式，避免解析错误
+- **子图状态隔离**：Worker 返回前清理中间工具消息，保持 Supervisor 视角干净
+- **Python 3.11+**：现代类型提示和性能改进
