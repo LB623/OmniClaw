@@ -1,5 +1,10 @@
 # Supervisor-Worker Multi-Agent 改造计划 v2
 
+> **状态：历史方案，已被 [single-agent-refactor-plan.md](single-agent-refactor-plan.md) 取代。**
+> 实施时间：2026-05 | 淘汰时间：2026-06-10
+> 淘汰原因：Supervisor-Worker 引入额外模型调用和路由复杂度但无实际多 Agent 协作收益，
+> 详见 [架构评估报告](../reviews/single-agent-refactor-plan-review.md)。
+
 > v2 更新说明：吸收外部技术评审意见，补入子图状态隔离、结构化路由、死循环保护、流式探测四项关键设计。
 
 ## Context

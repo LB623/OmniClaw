@@ -1,13 +1,14 @@
 # OmniClaw
 
-基于 LangGraph 的 Supervisor-Worker 多智能体 AI 终端。作为个人 Agent 架构研究平台，探索多智能体协作、工具编排和上下文管理等技术方向。
+基于 LangGraph 的单 Agent AI 工作台。采用标准 `agent ↔ tools` 循环架构，支持文件操作、命令执行、上下文管理、定时任务和安全策略。
 
 ## 特性
 
-- **Supervisor-Worker 多智能体架构** — Supervisor 负责意图理解与任务分发，Coder / Researcher / General 三个专职 Worker 子图各司其职，支持结构化路由和死循环保护
+- **单 Agent 架构** — 唯一 LLM Agent 直接理解请求、选择工具、执行多步任务并生成回复，无需路由层
 - **12 个内置工具** — 计算器、时间查询、用户画像记忆、文件读写、Shell 执行、定时任务管理等
-- **安全沙盒** — 路径穿越防护，所有文件/Shell 操作限制在 `workspace/office/` 内
-- **外部技能加载** — 支持 `workspace/office/skills/` 目录下的技能插件，两阶段调用（help → run）
+- **命令安全策略** — 三级风险分级引擎（ALLOW / REQUIRE_CONFIRM / DENY），Shell 执行改为参数数组
+- **安全沙盒** — 符号链接防护、路径穿越防护，所有文件/Shell 操作限制在 `workspace/office/` 内
+- **外部技能加载** — 支持 `workspace/office/skills/` 目录下的技能插件
 - **异步 REPL 终端** — 基于 prompt_toolkit，动态 spinner 动画、工具调用可视化、实时审计日志
 - **多模型支持** — OpenAI / Anthropic / 阿里云 / 腾讯云 / Z.AI / Ollama 等多种后端
 - **定时任务系统** — 后台心跳协程，支持一次性提醒和周期性任务
@@ -65,7 +66,7 @@ omniclaw run
 python3 entry/main.py
 ```
 
-启动后将看到 OmniClaw Banner，之后输入自然语言指令即可与多智能体系统交互。
+启动后将看到 OmniClaw Banner，之后输入自然语言指令即可与 Agent 交互。
 
 ### 5. 监视日志（可选）
 
@@ -80,22 +81,19 @@ omniclaw monitor
 ```
   ❯ 帮我写一个计算斐波那契数列的 Python 脚本
 
-  ● [supervisor] Supervisor → Coder
-  ● [coder] Tool Call: write_office_file
-  ● [coder] Tool Call: execute_office_shell
-  ● [coder] 斐波那契脚本已创建并验证通过，输出前 10 项：0 1 1 2 3 5 8 13 21 34
+  ● Tool Call: write_office_file
+  ● Tool Call: execute_office_shell
+  ❯ 斐波那契脚本已创建并验证通过，输出前 10 项：0 1 1 2 3 5 8 13 21 34
 
   ❯ 我的 office 目录下有哪些文件？
 
-  ● [supervisor] Supervisor → Researcher
-  ● [researcher] Tool Call: list_office_files
-  ● [researcher] office 目录包含 3 个文件：fib.py、data.csv、notes.md
+  ● Tool Call: list_office_files
+  ❯ office 目录包含 3 个文件：fib.py、data.csv、notes.md
 
   ❯ 帮我算一下 12345 * 6789
 
-  ● [supervisor] Supervisor → General
-  ● [general] Tool Call: calculator
-  ● [general] 12345 × 6789 = 83,810,205
+  ● Tool Call: calculator
+  ❯ 12345 × 6789 = 83,810,205
 ```
 
 ## 项目结构
@@ -103,7 +101,7 @@ omniclaw monitor
 ```
 OmniClaw/
 ├── omniclaw/core/              # 核心 Agent 与工具系统
-│   ├── agent.py                # Supervisor-Worker 多智能体图定义
+│   ├── agent.py                # 单 Agent 图定义 + 统一工具注册
 │   ├── context.py              # AgentState + 上下文修剪
 │   ├── provider.py             # LLM 提供商工厂
 │   ├── skill_loader.py         # 外部技能懒加载
@@ -114,20 +112,26 @@ OmniClaw/
 │   └── tools/
 │       ├── base.py             # 工具基类
 │       ├── builtins.py         # 内置工具（计算器、时间、画像、任务）
-│       └── sandbox_tools.py    # 文件 I/O + Shell 沙盒
+│       ├── sandbox_tools.py    # 文件 I/O + Shell 沙盒
+│       └── command_policy.py   # 命令安全策略分级引擎
 ├── entry/                      # CLI + REPL 入口
 │   ├── cli.py                  # Typer CLI（config / run / monitor 命令）
 │   ├── main.py                 # 异步 REPL 主循环
 │   └── monitor.py              # 实时日志查看器
-├── tests/                      # pytest 测试套件（74 个测试）
+├── tests/                      # pytest 测试套件
 │   ├── conftest.py             # 共享 fixtures
-│   ├── test_agent.py           # Agent 图结构测试
-│   ├── test_multi_agent.py     # 多智能体集成测试
+│   ├── test_agent.py           # Agent 图结构与工具注册测试
+│   ├── test_single_agent.py    # 单 Agent 集成测试（安全/心跳/工具循环）
+│   ├── test_provider.py        # Provider 测试
 │   ├── test_core/              # 核心模块测试
 │   └── test_tools/             # 工具层测试
 ├── docs/
-│   ├── architecture.md         # 架构设计文档
-│   └── supervisor-worker-plan.md  # 多智能体改造方案
+│   ├── README.md               # 文档索引
+│   ├── architecture/           # 架构设计文档
+│   ├── plans/                  # 设计计划（含历史方案）
+│   ├── guides/                 # 操作指南
+│   ├── reviews/                # 架构评估报告
+│   └── reports/                # 实施结果报告
 ├── workspace/office/           # 沙盒工作区（文件操作限制在此目录）
 ├── memory/                     # 用户画像 + 上下文记忆持久化目录
 ├── .env.example                # 环境变量配置示例
@@ -137,21 +141,20 @@ OmniClaw/
 
 ## 架构概览
 
-OmniClaw 采用 **Supervisor-Worker** 多智能体架构：
+OmniClaw 采用 **单 Agent 工具循环** 架构：
 
 ```
-用户输入 → Supervisor ──路由决策──→ Coder (沙盒工具)
-                ↑                     Researcher (只读分析)
-                │                     General (计算/记忆/任务)
-                └──────── Worker 返回结果 ←──────┘
-                                 ↓
-                          任务完成 → FINISH → 回复用户
+              +------------------+
+              |                  |
+              v                  |
+START ----> agent ----tool----> tools
+              |
+              +----no tool----> END
 ```
 
-- **Supervisor**：使用结构化输出（`RouterDecision`）进行路由决策，内置死循环保护（连续 3 次派发同一 Worker 自动终止）
-- **Coder Worker**：独立的 agent+tool 子图，负责编写代码、执行 Shell 命令、文件操作
-- **Researcher Worker**：只读角色，查找、读取、分析文件内容
-- **General Worker**：计算器、时间查询、用户画像管理、定时任务、外部技能调用
+- **Agent**：系统唯一的 LLM 推理节点，负责理解请求、调用工具、多步执行和生成回复
+- **Tools**：LangGraph ToolNode 执行工具调用，结果返回 Agent 继续推理
+- **安全边界**：由 `command_policy.py` + 路径校验 + 批量删除前置拒绝 + 未来审批票据多层级兜底
 
 详见 [系统架构](docs/architecture/architecture.md)。其他设计、指南和复盘文档见
 [文档索引](docs/README.md)。
@@ -162,8 +165,8 @@ OmniClaw 采用 **Supervisor-Worker** 多智能体架构：
 # 运行全部测试
 python3 -m pytest tests/ -v
 
-# 仅运行多智能体集成测试
-python3 -m pytest tests/test_multi_agent.py -v
+# 仅运行单 Agent 集成测试
+python3 -m pytest tests/test_single_agent.py -v
 
 # 仅运行工具层测试
 python3 -m pytest tests/test_tools/ -v

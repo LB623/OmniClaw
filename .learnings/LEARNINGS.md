@@ -89,3 +89,21 @@ Docker Compose 挂载 `/app/entry` 和 `/app/omniclaw` 后，直接执行镜像�
 - Pattern-Key: prompt-toolkit-streaming-output-channel
 
 ---
+
+## [LRN-20260610-001] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: tools
+
+### 内容
+Agent 工厂函数接受 `tools` 参数不代表自定义工具已经生效。只断言图能够成功创建，会漏掉“参数被接收但没有加入任何实际工具集合”的假契约。
+
+### 建议修复
+工具注入测试必须检查传给模型 `bind_tools` 的真实工具名称，并增加至少一个自定义工具调用测试；对重复工具名应采用明确的失败策略。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: verify-custom-tools-reach-model-binding
+
+---

@@ -3,7 +3,7 @@ import sys
 import time
 import asyncio
 import random
-from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage, AIMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from prompt_toolkit import PromptSession, print_formatted_text
@@ -98,11 +98,7 @@ async def rollback_failed_turn(app, config, existing_message_ids: set[str]) -> N
     if removals:
         await app.aupdate_state(
             config,
-            {
-                "messages": removals,
-                "next_worker": "FINISH",
-                "loop_count": 0,
-            },
+            {"messages": removals},
         )
 
 
@@ -143,8 +139,12 @@ async def async_main():
 
         spinner = SpinnerState()
 
-        thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v3")
-        config = {"configurable": {"thread_id": thread_id}}
+        # 单 Agent 架构使用新线程 ID，避免加载旧 Supervisor-Worker 状态
+        thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v4_single_agent")
+        config = {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": 30,
+        }
 
 
         def get_bottom_toolbar():
@@ -192,6 +192,10 @@ async def async_main():
                     for message in state_before.values.get("messages", [])
                     if message.id
                 }
+
+                # 记录本轮已展示的 message ID，避免重复输出
+                shown_message_ids: set = set()
+
                 try:
                     async for event in app.astream(
                         inputs,
@@ -199,62 +203,44 @@ async def async_main():
                         stream_mode="updates",
                     ):
                         for node_name, node_data in event.items():
-                            if node_name == "supervisor":
+                            if node_name == "agent":
                                 msgs = node_data.get("messages", [])
                                 if not msgs:
                                     continue
 
-                                # Check for direct response from supervisor (fallback/error only)
-                                direct_msgs = [m for m in msgs
-                                    if hasattr(m, "content") and m.content
-                                    and "[Supervisor" not in str(m.content)]
-                                if direct_msgs:
-                                    spinner.is_spinning = False
-                                    for dm in direct_msgs:
-                                        cprint(f"  \033[38;5;141m❯\033[0m \033[38;5;250m{dm.content.strip()}\033[0m")
-                                    continue
-
-                                # Routing spinner
-                                last_msg = msgs[-1]
-                                content = getattr(last_msg, "content", "")
-                                if content and "[Supervisor" in str(content):
-                                    if "FINISH" in str(content):
-                                        spinner.is_spinning = False
-                                    else:
-                                        if "coder" in str(content):
-                                            spinner.tool_msg = "Supervisor → Coder"
-                                        elif "researcher" in str(content):
-                                            spinner.tool_msg = "Supervisor → Researcher"
-                                        elif "general" in str(content):
-                                            spinner.tool_msg = "Supervisor → General"
-                                        spinner.is_tool_calling = True
-
-                            elif node_name in ("coder", "researcher", "general"):
-                                msgs = node_data.get("messages", [])
-                                if not msgs:
-                                    continue
-
-                                # Check all recent messages for tool calls
+                                # 检查是否有 tool calls
                                 has_tool_calls = False
                                 for msg in msgs:
                                     if hasattr(msg, "tool_calls") and msg.tool_calls:
                                         has_tool_calls = True
                                         for tc in msg.tool_calls:
                                             spinner.is_tool_calling = True
-                                            spinner.tool_msg = f"[{node_name}] {tc['name']}..."
-                                            cprint(f"  ●\033[38;5;51m [{node_name}] Tool Call: \033[0m{tc['name']}")
+                                            spinner.tool_msg = f"Tool Call: {tc['name']}..."
+                                            cprint(f"  ●\033[38;5;51m Tool Call: \033[0m{tc['name']}")
                                             cprint('')
 
-                                # Show final text response (skip supervisor routing messages)
-                                if not has_tool_calls:
-                                    user_visible = [m for m in msgs
-                                        if hasattr(m, "content") and m.content
-                                        and "[Supervisor" not in str(m.content)]
-                                    if user_visible:
-                                        last_msg = user_visible[-1]
-                                        spinner.is_spinning = False
+                                if has_tool_calls:
+                                    continue
 
-                                        lines = last_msg.content.strip().split('\n')
+                                # 无 tool_calls → 最终文本回复，仅展示未展示过的
+                                final_texts = []
+                                for msg in msgs:
+                                    msg_id = getattr(msg, "id", None)
+                                    if msg_id and msg_id in shown_message_ids:
+                                        continue
+                                    if hasattr(msg, "content") and msg.content:
+                                        content = msg.content
+                                        # 跳过内部标记消息
+                                        if isinstance(content, str) and "[Supervisor" in content:
+                                            continue
+                                        final_texts.append(content)
+                                        if msg_id:
+                                            shown_message_ids.add(msg_id)
+
+                                if final_texts:
+                                    spinner.is_spinning = False
+                                    for text in final_texts:
+                                        lines = str(text).strip().split('\n')
                                         if lines:
                                             formatted_out = f"  \033[38;5;141m❯\033[0m \033[38;5;250m{lines[0]}"
                                             for line in lines[1:]:

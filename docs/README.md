@@ -15,6 +15,7 @@
 
 - [流式输出实施计划](plans/streaming-output-plan.md)
 - [Supervisor-Worker 改造计划](plans/supervisor-worker-plan.md)
+- [单 Agent 架构改造计划](plans/single-agent-refactor-plan.md)
 - [Bocha Web Search 接入计划](plans/web-search-bocha-plan.md)
 - [危险命令安全加固计划](plans/dangerous-command-safety-plan.md)
 
