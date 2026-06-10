@@ -23,12 +23,12 @@ app = typer.Typer(help="OmniClaw - 多 Agent 智能终端")
 console = Console()
 
 omni_style = questionary.Style([
-    ('qmark', 'fg:#8d52ff bold'),
-    ('question', 'fg:#00ffff bold'),
-    ('answer', 'fg:#8d52ff bold'),
-    ('pointer', 'fg:#00ffff bold'),
-    ('highlighted', 'fg:#00ffff bold'),
-    ('selected', 'fg:#00ffff'),
+    ('qmark', 'fg:#808080'),
+    ('question', 'fg:#5ac8fa bold'),
+    ('answer', 'fg:#5ac8fa bold'),
+    ('pointer', 'fg:#5ac8fa bold'),
+    ('highlighted', 'fg:#5ac8fa bold'),
+    ('selected', 'fg:#5ac8fa'),
     ('instruction', 'fg:#808080 dim'),
 ])
 
@@ -38,13 +38,25 @@ ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
 def config_wizard():
     console.clear()
     console.print(Panel(
-        "👾 Welcome to [bold #8d52ff]OmniClaw[/bold #8d52ff]...\n\n☁️[dim] 请完成模型配置，我们将把密钥安全固化在本地。[/dim]",
-        title="[bold white]✦  OmniClaw Config[/bold white]",
-        border_style="#8d52ff"
+        "Welcome to OmniClaw.\n[dim]请完成模型配置，密钥将被安全固化在本地。[/dim]",
+        title="[bold white]OmniClaw Config[/bold white]",
+        border_style="white"
     ))
     provider_raw = questionary.select(
         "选择你的模型提供商 (Provider):",
-        choices=["openai", "anthropic", "aliyun (openai compatible)","tencent (openai compatible)", "z.ai (openai compatible)", "other (openai compatible)", "ollama"],
+        choices=[
+            "openai", 
+            "anthropic", 
+            "deepseek (openai compatible)",
+            "minimax (openai compatible)",
+            "aliyun (openai compatible)",
+            "tencent (openai compatible)", 
+            "moonshot (openai compatible)",
+            "siliconflow (openai compatible)",
+            "z.ai (openai compatible)", 
+            "other (openai compatible)", 
+            "ollama"
+        ],
         style=omni_style,
         instruction="(按上下键选择，回车确认)"
     ).ask()

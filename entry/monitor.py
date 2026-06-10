@@ -1,14 +1,17 @@
 import time
 import json
 import os
+from collections import deque
+from datetime import datetime
+
 from rich.console import Console
 from rich.theme import Theme
 from rich.panel import Panel
 from rich.text import Text
 from rich.align import Align
 from rich import box
-from datetime import datetime
-
+from rich.layout import Layout
+from rich.live import Live
 
 omni_theme = Theme({
     "info": "dim cyan",
@@ -23,51 +26,121 @@ omni_theme = Theme({
 
 console = Console(theme=omni_theme)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOG_FILE = os.path.join(PROJECT_ROOT, "logs", "local_geek_master.jsonl")
+thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v4_single_agent")
+LOG_FILE = os.path.join(PROJECT_ROOT, "logs", f"{thread_id}.jsonl")
 
-def print_header():
-    monster = (
-        "  ▄█▄▄█▄  \n"
-        " ▀██████▀ \n"
-        " ██▄██▄██ \n"
-        "  ▀    ▀  "
+class DashboardState:
+    def __init__(self):
+        self.events = deque(maxlen=40)  # 左侧事件流，保留最后40条
+        self.active_tool = "等待指令..."
+        self.active_tool_args = "{}"
+        self.latest_result = "暂无结果"
+        self.system_status = "休眠中 (Listening)"
+        self.last_update_ts = ""
+
+state = DashboardState()
+
+def make_layout() -> Layout:
+    layout = Layout(name="root")
+    layout.split(
+        Layout(name="header", size=3),
+        Layout(name="main", ratio=1)
+    )
+    layout["main"].split_row(
+        Layout(name="left", ratio=6),
+        Layout(name="right", ratio=4)
+    )
+    layout["right"].split_column(
+        Layout(name="top_right", ratio=1),
+        Layout(name="bottom_right", ratio=1)
+    )
+    return layout
+
+def generate_header() -> Panel:
+    grid = Text(justify="center")
+    grid.append("👾 OmniClaw Live Dashboard ", style="bold color(141)")
+    if state.last_update_ts:
+        grid.append(f"| 最后更新: {state.last_update_ts}", style="dim white")
+    return Panel(grid, style="color(141)", box=box.ROUNDED)
+
+def generate_left_panel() -> Panel:
+    content = Text()
+    for ev in state.events:
+        # 使用 Text.from_markup 解析字符串里的富文本标签
+        content.append(Text.from_markup(ev + "\n"))
+    
+    # 填补充足的换行，让内容始终沉在底部
+    # Rich 会自动处理超出截断
+    return Panel(
+        Align.left(content, vertical="bottom"),
+        title="[bold white]✦ Event Stream (事件流)[/bold white]",
+        border_style="cyan",
+        box=box.ROUNDED
     )
 
-    content = Text(justify="center")
-    content.append("\n  Live Stream  \n\n", style="bold white italic")
-    content.append(monster + "\n\n", style="color(141)")
-    content.append("   What is OmniClaw doing?    \n", style="dim white italic")
-
-    panel = Panel(
-        Align.center(content),
-        title="[bold color(141)] OmniClaw [/bold color(141)]",
-        title_align="left",
+def generate_top_right() -> Panel:
+    content = Text()
+    content.append(f"当前执行工具: ", style="bold white")
+    content.append(f"{state.active_tool}\n\n", style="bold color(141)")
+    content.append("传入参数:\n", style="dim white")
+    content.append(f"{state.active_tool_args}", style="color(141)")
+    
+    return Panel(
+        content,
+        title="[bold white]✦ Active Intention (当前意图)[/bold white]",
         border_style="color(141)",
-        box=box.ROUNDED,
-        width=42,
-        padding=0
+        box=box.ROUNDED
     )
 
-    console.print(Align.center(panel))
-    console.print()
+def generate_bottom_right() -> Panel:
+    content = Text()
+    content.append("系统底层状态: ", style="bold white")
+    content.append(f"{state.system_status}\n\n", style="warning")
+    content.append("最新环境回传:\n", style="dim white")
+    content.append(f"{state.latest_result}", style="cyan")
+    
+    return Panel(
+        content,
+        title="[bold white]✦ Environment (环境反馈)[/bold white]",
+        border_style="cyan",
+        box=box.ROUNDED
+    )
+
+def update_layout(layout: Layout):
+    layout["header"].update(generate_header())
+    layout["left"].update(generate_left_panel())
+    layout["top_right"].update(generate_top_right())
+    layout["bottom_right"].update(generate_bottom_right())
 
 def tail_f(filepath):
     if not os.path.exists(filepath):
-        console.print(f"[warning]⏳ 等待日志文件生成...[/warning]")
+        state.events.append("[warning]⏳ 等待日志文件生成...[/warning]")
         while not os.path.exists(filepath):
             time.sleep(0.5)
+            yield None
 
     with open(filepath, 'r', encoding='utf-8') as f:
+        # 使用 readlines() 避免迭代器的预读取 buffer 破坏 readline 的尾随
+        lines = f.readlines()
+        for line in lines[-50:]:
+            yield line
+            
+        state.events.append("[dim cyan]✦ 监控网络已连接，开始实时监听...[/dim cyan]")
+        
+        # 确保指针在真正的文件末尾，清除可能的 EOF 状态
         f.seek(0, 2)
-        print_header()
         while True:
+            # 有些系统需要 seek 来刷新 EOF 标志
+            where = f.tell()
             line = f.readline()
             if not line:
                 time.sleep(0.1)
-                continue
-            yield line
+                f.seek(where)
+                yield None
+            else:
+                yield line
 
-def render_event(line: str):
+def process_event(line: str):
     try:
         data = json.loads(line.strip())
         event = data.get("event")
@@ -79,36 +152,66 @@ def render_event(line: str):
         except:
             ts = ts_str.split("T")[-1][:8]
 
-        prefix = f"[timestamp][ {ts} ][/timestamp] "
+        state.last_update_ts = ts
+        prefix = f"[dim white][{ts}][/dim white] "
 
         if event == "llm_input":
             count = data.get("message_count", 0)
-            console.print(f"{prefix}[llm_input]🧠 神经元唤醒：发送了 {count} 条上下文记忆...[/llm_input]")
+            msg = f"{prefix}[dim cyan]🧠 神经元唤醒：发送了 {count} 条上下文记忆...[/dim cyan]"
+            state.events.append(msg)
+            state.system_status = "思考中 (Thinking)"
 
         elif event == "tool_call":
             tool_name = data.get("tool", "unknown")
-            args_str = json.dumps(data.get("args", {}), ensure_ascii=False, indent=2)
-            content = f"[bold white] ● 使用工具: [/bold white][bold color(141)]{tool_name}[/bold color(141)]\n传入参数:\n{args_str}"
-            console.print(Panel(content, title=f"✦ 意图决断 [ {ts} ]", title_align="left", border_style="color(141)", width=60))
+            args_dict = data.get("args", {})
+            args_str = json.dumps(args_dict, ensure_ascii=False, indent=2)
+            
+            msg = f"{prefix}[bold color(141)]● 意图决断:[/bold color(141)] 使用工具 {tool_name}"
+            state.events.append(msg)
+            
+            state.active_tool = tool_name
+            state.active_tool_args = args_str
+            state.system_status = f"执行工具中: {tool_name}"
+            state.latest_result = "等待执行结果..."
 
         elif event == "tool_result":
             tool_name = data.get("tool", "unknown")
             result = data.get("result_summary", "")
-            display_result = result[:300] + "\n...[截断]..." if len(result) > 300 else result
-            content = f"[bold white] ● 执行结果: [/bold white][bold cyan]{tool_name}[/bold cyan]\n{display_result}"
-            console.print(Panel(content, title=f"✦ 环境回传 [ {ts} ]", title_align="left", border_style="cyan", width=60))
+            
+            msg = f"{prefix}[bold cyan]● 环境回传:[/bold cyan] {tool_name} 执行完毕。"
+            state.events.append(msg)
+            
+            display_result = result[:500] + "\n...[截断]..." if len(result) > 500 else result
+            state.latest_result = display_result
+            state.system_status = "空闲/分析结果中"
 
         elif event == "system_action":
             action = data.get("content", "")
-            console.print(f"{prefix}[warning]✦ 底层状态机：{action}[/warning]")
+            msg = f"{prefix}[warning]✦ 底层状态机:[/warning] {action}"
+            state.events.append(msg)
+            state.system_status = action
+            
+        elif event == "ai_message":
+            msg = f"{prefix}[bold bright_magenta]💬 OmniClaw:[/bold bright_magenta] 完成思考并回复了消息"
+            state.events.append(msg)
+            state.system_status = "休眠中 (Listening)"
+            state.latest_result = "AI 已回复，等待你的新指令"
 
-    except: pass
+    except Exception:
+        pass
 
 def main():
     try:
         console.clear()
-        for line in tail_f(LOG_FILE):
-            render_event(line)
+        layout = make_layout()
+        
+        # 使用 alternate screen 保证退出后恢复原终端状态
+        with Live(layout, refresh_per_second=10, screen=True):
+            for line in tail_f(LOG_FILE):
+                if line:
+                    process_event(line)
+                update_layout(layout)
+                
     except KeyboardInterrupt:
         console.print("\n[warning]✦ 监控网络已断开。[/warning]")
 

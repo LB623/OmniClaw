@@ -295,7 +295,7 @@ def create_agent_app(
             try:
                 from prompt_toolkit import print_formatted_text
                 from prompt_toolkit.formatted_text import ANSI
-                print_formatted_text(ANSI("\033[K \033[38;5;141m ● 正在更新上下文记忆... \033[0m"))
+                print_formatted_text(ANSI("\033[K \033[38;5;245m ● 正在更新上下文记忆... \033[0m"))
             except ImportError:
                 pass
 
