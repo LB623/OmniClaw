@@ -23,6 +23,25 @@ docker compose run --rm test
 docker compose run --rm omniclaw
 ```
 
+开发模式会将宿主机的 `entry/` 和 `omniclaw/` 只读挂载到容器中。
+修改这些目录中的 Python 代码后，退出当前进程并重新运行上述命令即可，
+不需要重新构建镜像。
+
+Compose 使用 `python -m entry.cli run` 从 `/app` 启动，确保 Python
+优先加载挂载的最新源码，而不是镜像中上一次构建时安装的旧 wheel。
+
+只有修改以下文件时才需要重新构建：
+
+- `requirements.txt`
+- `setup.py`
+- `Dockerfile`
+- `compose.yaml` 中与镜像构建相关的配置
+
+```bash
+docker compose build omniclaw
+docker compose run --rm omniclaw
+```
+
 容器会读取项目根目录的 `.env`，但 `.env` 不会被复制进镜像。
 运行数据保存在 Docker 命名卷中：
 

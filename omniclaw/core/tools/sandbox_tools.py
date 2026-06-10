@@ -1,17 +1,27 @@
 import os
+import shlex
 import subprocess
 from .base import omniclaw_tool
+from .command_policy import RiskLevel, evaluate_command
 from ..config import OFFICE_DIR
-import re
 import platform
 
 SYS_OS = platform.system()
 
 def _get_safe_path(relative_path: str) -> str:
-    base_dir = os.path.abspath(OFFICE_DIR)
-    target_path = os.path.abspath(os.path.join(base_dir, relative_path))
+    if not isinstance(relative_path, str):
+        raise PermissionError("越权拦截：路径必须是字符串。")
+    if os.path.isabs(relative_path):
+        raise PermissionError(f"越权拦截：禁止使用绝对路径 '{relative_path}'。")
 
-    if not target_path.startswith(base_dir):
+    base_dir = os.path.realpath(OFFICE_DIR)
+    target_path = os.path.realpath(os.path.join(base_dir, relative_path))
+    try:
+        is_within_office = os.path.commonpath([base_dir, target_path]) == base_dir
+    except ValueError:
+        is_within_office = False
+
+    if not is_within_office:
         raise PermissionError(f"越权拦截：你试图访问沙盒外的路径 '{relative_path}'！你只能在 office 工位内活动。")
 
     return target_path
@@ -74,7 +84,7 @@ def write_office_file(filepath: str, content: str, mode: str = "w") -> str:
 
     ⚠️ 智能体操作规范：
     1. 如果你要修改一个长文件中间的某几行，目前最安全的做法是：读取原文件，在你的内存中完成替换，然后用 "w" 模式把【完整的最新代码】重写进去。
-    2. 如果你需要重命名文件或删除文件，请直接使用 execute_office_shell 工具执行 `mv` 或 `rm` 命令。
+    2. 重命名、覆盖和删除属于高风险操作。当前版本会阻断 Shell 中的 `mv`、`cp`、`rm` 等命令，等待后续真人审批或回收站工具。
     3. 禁止编写 与 跳出office工位 相关的任何语言脚本！
     """
     try:
@@ -103,27 +113,31 @@ def execute_office_shell(command: str) -> str:
     在 office 工位中执行 Shell 命令。
 
     ⚠️ 【极其重要的环境限制】：
-    1. 💻 跨平台注意：当前宿主机可能是 Windows、Linux 或 Mac。请根据你得到的环境反馈，使用对应的原生 Shell 命令（例如 Win 用 dir/del，Linux 用 ls/rm）。如果命令报错，请自行调整重试！
-    2. 这是一个非交互式终端！所有命令必须携带免确认参数（如 -y, --quiet）。
+    1. 当前策略只开放少量可直接执行的简单命令；不在允许列表中的平台命令会被拒绝。
+    2. 当前只允许经过策略校验的简单命令，并使用参数数组执行，不支持管道、重定向、变量展开、通配符或解释器包装。
     3. 禁止使用 cd 命令跳出当前目录，你的活动范围仅限 office。
     4. [无状态警告] 每次执行都是独立的终端进程！需要进入子目录请使用“命令链”或相对路径。
-    5. 禁止一切形式跳出office工位!!! 例如运行跳出或查看office路径的任何脚本以及其他高危操作。
+    5. 删除、覆盖、Git 清理等命令在真人审批上线前会被安全阻断。
     """
     try:
-        dangerous_patterns = [
-            r"\.\.",
-            r"(?:^|\s|[<>|&;])/",
-            r"(?:^|\s|[<>|&;])~",
-            r"(?:^|\s|[<>|&;])\\",
-            r"(?i)(?:^|\s|[<>|&;])[a-z]:",
-        ]
-        for pattern in dangerous_patterns:
-            if re.search(pattern, command):
-                return f"❌ 权限拒绝：检测到危险的目录跳转指令。你被禁止离开 office 工位！"
+        decision = evaluate_command(command, OFFICE_DIR)
+        if decision.level == RiskLevel.DENY:
+            return (
+                f"❌ 权限拒绝：{decision.reason}\n"
+                f"规则：{decision.matched_rule}\n"
+                f"命令哈希：{decision.command_hash}"
+            )
+        if decision.level == RiskLevel.REQUIRE_CONFIRM:
+            return (
+                f"⚠️ 高风险命令尚未执行：{decision.reason}\n"
+                "当前版本尚未启用真人审批流程，因此该命令被安全阻断。\n"
+                f"规则：{decision.matched_rule}\n"
+                f"命令哈希：{decision.command_hash}"
+            )
 
         result = subprocess.run(
-            command,
-            shell=True,
+            shlex.split(decision.normalized_command, posix=os.name != "nt"),
+            shell=False,
             cwd=OFFICE_DIR,
             capture_output=True,
             encoding='utf-8',
@@ -132,7 +146,7 @@ def execute_office_shell(command: str) -> str:
         )
 
         output = f" ● 当前系统: {SYS_OS}\n"
-        output += f" ● 执行命令: `{command}`\n"
+        output += f" ● 执行命令: `{decision.normalized_command}`\n"
         output += f" ● 退出码 (Exit Code): {result.returncode}\n"
 
         stdout = result.stdout.strip()

@@ -3,8 +3,12 @@ import json
 import asyncio
 import calendar
 from datetime import datetime, timedelta
+from langchain_core.messages import HumanMessage
 from .config import TASKS_FILE
 from .tools.builtins import tasks_lock
+
+SCHEDULED_TASK_EVENT = "scheduled_task"
+
 
 async def pacemaker_loop(task_queue: asyncio.Queue, check_interval: int = 10):
     while True:
@@ -79,9 +83,13 @@ async def pacemaker_loop(task_queue: asyncio.Queue, check_interval: int = 10):
                     pass
 
         for t in triggered_tasks:
-            system_msg = (
-                f"【系统内部心跳触发】\n"
-                f"你设定的定时任务已到期，请立即主动提醒用户或执行动作。\n"
-                f"任务内容：{t['description']}"
+            await task_queue.put(
+                HumanMessage(
+                    content=t["description"],
+                    additional_kwargs={
+                        "omniclaw_event": SCHEDULED_TASK_EVENT,
+                        "task_id": t.get("id", ""),
+                        "target_time": t.get("target_time", ""),
+                    },
+                )
             )
-            await task_queue.put(system_msg)

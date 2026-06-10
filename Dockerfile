@@ -13,10 +13,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt setup.py ./
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install -r requirements.txt
+
 COPY entry ./entry
 COPY omniclaw ./omniclaw
 
-RUN python -m pip install --no-cache-dir .
+RUN python -m pip install --no-deps --no-build-isolation .
 
 FROM base AS runtime
 
@@ -26,7 +30,8 @@ CMD ["omniclaw", "run"]
 
 FROM base AS test
 
-RUN python -m pip install --no-cache-dir pytest
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install pytest
 
 COPY tests ./tests
 

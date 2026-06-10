@@ -92,7 +92,9 @@ class TestPacemakerLoop:
             except KeyboardInterrupt:
                 pass
             triggered = queue.get_nowait()
-            assert "overdue task" in triggered
+            assert triggered.content == "overdue task"
+            assert triggered.additional_kwargs["omniclaw_event"] == "scheduled_task"
+            assert triggered.additional_kwargs["task_id"] == "due1"
             # After triggering, non-repeating task should be removed
             with open(temp_tasks_file) as f:
                 remaining = json.loads(f.read())

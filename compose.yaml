@@ -8,10 +8,14 @@ services:
       - .env
     environment:
       OMNICLAW_WORKSPACE: /data/workspace
+      PYTHONPATH: /app
       TZ: Asia/Shanghai
+    command: ["python", "-m", "entry.cli", "run"]
     stdin_open: true
     tty: true
     volumes:
+      - ./entry:/app/entry:ro
+      - ./omniclaw:/app/omniclaw:ro
       - omniclaw_workspace:/data/workspace
       - omniclaw_logs:/app/logs
 
@@ -25,6 +29,10 @@ services:
       TZ: Asia/Shanghai
     tmpfs:
       - /tmp/omniclaw-test
+    volumes:
+      - ./entry:/app/entry:ro
+      - ./omniclaw:/app/omniclaw:ro
+      - ./tests:/app/tests:ro
 
 volumes:
   omniclaw_workspace:

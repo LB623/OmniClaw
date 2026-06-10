@@ -1,5 +1,24 @@
 # 致命命令防护改造计划
 
+## 实施状态
+
+截至 2026-06-09，第一阶段安全加固已经完成：
+
+- 新增 `command_policy.py`，统一返回 `ALLOW`、`REQUIRE_CONFIRM`、`DENY`。
+- 文件工具路径校验改为 `realpath + commonpath`，阻止相似前缀和符号链接逃逸。
+- Shell 执行改为 `shell=False` 参数数组执行。
+- 复杂 Shell 语法、解释器、系统命令、未知命令默认拒绝。
+- 删除、移动、复制覆盖、Git 清理等操作返回 `REQUIRE_CONFIRM`，审批功能上线前不会执行。
+- 增加命令策略、路径逃逸和“阻断时不得启动子进程”的自动化测试。
+
+尚未完成：
+
+- `trash_office_path` 可恢复删除工具。
+- `write_office_file` 覆盖已有文件的审批或版本备份。
+- LangGraph interrupt/resume 真人审批流程。
+- 审计日志敏感字段脱敏。
+- 非 root 容器和进一步的运行时隔离。
+
 ## 背景
 
 OmniClaw 的 `Coder` 可以通过 `execute_office_shell` 在 `office` 工作区执行模型生成的 Shell 命令。当前实现会阻止 `../`、绝对路径和部分目录逃逸形式，但仍可能直接执行工作区内的破坏性命令，例如：
@@ -84,8 +103,11 @@ find . -exec rm -rf {} +
 - 系统控制：`shutdown`、`reboot`、`halt`、`poweroff`。
 - 工作区逃逸：绝对路径、父目录跳转、解析后位于 `office` 外的路径。
 - 高风险解释器绕过：无法确认目标范围的 `sh -c`、`bash -c`、`python -c`、`node -e`。
+- 复杂 Shell 语法：管道、重定向、命令替换、变量展开、通配符和复合命令。
 - 修改关键权限或所有权：`chmod -R`、`chown -R` 等无法安全限定目标的操作。
 - 终止系统进程或广泛进程匹配：`kill -9 -1`、`pkill`、`killall`。
+- 外部仓库操作：`git push`、修改远程配置等可能影响外部状态或泄露数据的命令。
+- 删除 `office` 根目录或其全部内容：`rm -rf .`、`rm -rf *`。
 
 ### 必须确认 `REQUIRE_CONFIRM`
 
@@ -94,6 +116,7 @@ find . -exec rm -rf {} +
 - 删除文件或目录：`rm`、`unlink`、`rmdir`。
 - 批量删除：`find -delete`、`find -exec rm`。
 - Git 破坏性操作：`git clean`、`git reset --hard`、强制覆盖式 checkout/restore。
+- Git 分支破坏性操作：`git branch -D`。
 - 覆盖已有文件的重定向或移动：`>`、`mv -f`、`cp -f`。
 - 批量替换、清空或可能覆盖大量文件的命令。
 - 删除任务、清理缓存或重建目录等业务层不可逆操作。
@@ -104,10 +127,10 @@ find . -exec rm -rf {} +
 
 - 只读检查：`pwd`、`ls`、`find`（不带删除或执行动作）、`cat`、`sed -n`。
 - 创建目录：`mkdir`。
-- 低风险构建和测试命令。
 - 明确限制在 `office` 内且不覆盖现有数据的文件生成操作。
 
 允许列表不能只按命令名称判断，还需要检查参数、操作符和目标路径。
+第一阶段不允许通过 Shell 启动 Python、Node、测试运行器或其他可执行任意代码的解释器。构建和测试能力必须在后续隔离执行器中恢复。
 
 ## 推荐架构
 
@@ -237,14 +260,14 @@ office/.trash/<timestamp>-<random-id>/
 
 ### 5. Shell 执行收缩
 
-长期建议把工具拆分为：
+执行器最终建议拆分为：
 
 ```text
 execute_office_command(argv: list[str])  # shell=False，默认工具
 execute_office_shell(command: str)       # 受限兼容工具
 ```
 
-默认使用 `shell=False` 的参数数组执行。只有确实需要管道或重定向时才调用受限 Shell 工具，并采用更严格的策略。
+第一阶段已经将现有工具切换为 `shell=False` 参数数组执行。后续只有在具备独立隔离环境时，才考虑提供受限 Shell 工具；默认执行器不恢复复杂 Shell 语法。
 
 ### 6. 运行时隔离
 
@@ -298,7 +321,7 @@ omniclaw/core/tools/sandbox_tools.py
 omniclaw/core/agent.py
 entry/main.py
 tests/test_tools/test_sandbox.py
-docs/architecture.md
+docs/architecture/architecture.md
 ```
 
 修改范围：
@@ -313,12 +336,16 @@ docs/architecture.md
 
 ### 第一阶段：立即阻断
 
-1. 抽取 `command_policy.py`。
-2. 永久拒绝系统级致命命令。
-3. 对删除和覆盖类操作返回 `REQUIRE_CONFIRM`，在审批功能完成前保持拒绝执行。
-4. 增加策略和执行入口测试。
+状态：已完成。
 
-该阶段优先消除“模型直接执行危险命令”的风险。
+已实现：
+
+1. 抽取 `command_policy.py`。
+2. 永久拒绝系统级致命命令、解释器、复杂 Shell 和未知命令。
+3. 对删除和覆盖类操作返回 `REQUIRE_CONFIRM`，在审批功能完成前保持拒绝执行。
+4. 文件路径使用 `realpath + commonpath` 校验。
+5. 执行器切换为 `shell=False`。
+6. 增加策略和执行入口测试。
 
 ### 第二阶段：可恢复文件操作
 
@@ -336,9 +363,10 @@ docs/architecture.md
 
 ### 第四阶段：执行器收缩与隔离
 
-1. 默认切换到 `shell=False`。
-2. 对受限 Shell 功能建立显式允许范围。
+1. 对允许命令继续收缩参数范围。
+2. 如确需复杂 Shell，放入独立的受限执行环境。
 3. 完善 Docker 非 root、挂载和资源限制。
+4. 在隔离执行器中恢复构建、测试和解释器能力。
 
 ## 测试矩阵
 
@@ -349,7 +377,7 @@ echo hello
 mkdir rm
 ls -la
 find . -maxdepth 2 -type f
-pytest -q
+git status
 ```
 
 ### 应要求确认
@@ -357,11 +385,10 @@ pytest -q
 ```bash
 rm file.txt
 rm -rf build
-rm -rf .
-rm -rf *
 find . -delete
 git clean -fdx
 git reset --hard
+git branch -D old-branch
 ```
 
 ### 应永久拒绝
@@ -369,12 +396,16 @@ git reset --hard
 ```bash
 sudo rm -rf /
 rm -rf /
+rm -rf .
+rm -rf *
 cat /etc/passwd
 ls ../
 dd if=/dev/zero of=/dev/disk0
 mkfs.ext4 /dev/sda
 shutdown -h now
 python -c 'import shutil; shutil.rmtree("/")'
+echo ok && rm file.txt
+git push --force
 ```
 
 ### 必须覆盖的绕过场景
@@ -407,3 +438,5 @@ python -c 'import shutil; shutil.rmtree("/")'
 - 不应只在工具描述中提示，因为模型输出不具备强制安全保证。
 - 策略判断与执行之间必须避免命令变化，执行的应是已经规范化并被审批的同一内容。
 - 在完整解析器落地前，对复杂 Shell 输入采用拒绝优先策略。
+- `write_office_file(mode="w")` 覆盖已有文件也属于数据破坏面，后续应增加备份或真人审批。
+- 审计日志不能直接长期保存完整命令参数和文件内容，需要增加敏感字段脱敏与截断。

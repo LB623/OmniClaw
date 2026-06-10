@@ -153,7 +153,8 @@ OmniClaw 采用 **Supervisor-Worker** 多智能体架构：
 - **Researcher Worker**：只读角色，查找、读取、分析文件内容
 - **General Worker**：计算器、时间查询、用户画像管理、定时任务、外部技能调用
 
-详见 [docs/architecture.md](docs/architecture.md)。
+详见 [系统架构](docs/architecture/architecture.md)。其他设计、指南和复盘文档见
+[文档索引](docs/README.md)。
 
 ## 运行测试
 

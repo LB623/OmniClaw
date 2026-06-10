@@ -25,6 +25,9 @@ def get_provider(
     if provider_name in ["openai", "aliyun", "dashscope", "z.ai", "tencent", "other"]:
         from langchain_openai import ChatOpenAI
 
+        kwargs.setdefault("max_retries", 4)
+        kwargs.setdefault("timeout", 60)
+
         current_api_key = api_key or os.environ.get("OPENAI_API_KEY")
         if not current_api_key:
             raise ValueError(f"未找到 API Key！请确保 .env 中配置了 OPENAI_API_KEY")

@@ -3,7 +3,7 @@ import sys
 import time
 import asyncio
 import random
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from prompt_toolkit import PromptSession, print_formatted_text
@@ -87,6 +87,25 @@ def cprint(text="", end="\n"):
     print_formatted_text(ANSI(str(text)), end=end)
 
 
+async def rollback_failed_turn(app, config, existing_message_ids: set[str]) -> None:
+    """移除失败调用写入 checkpoint 的本轮消息，避免污染后续对话。"""
+    snapshot = await app.aget_state(config)
+    removals = [
+        RemoveMessage(id=message.id)
+        for message in snapshot.values.get("messages", [])
+        if message.id and message.id not in existing_message_ids
+    ]
+    if removals:
+        await app.aupdate_state(
+            config,
+            {
+                "messages": removals,
+                "next_worker": "FINISH",
+                "loop_count": 0,
+            },
+        )
+
+
 async def async_main():
     print_banner()
 
@@ -124,7 +143,8 @@ async def async_main():
 
         spinner = SpinnerState()
 
-        config = {"configurable": {"thread_id": "local_geek_master"}}
+        thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v3")
+        config = {"configurable": {"thread_id": thread_id}}
 
 
         def get_bottom_toolbar():
@@ -141,7 +161,6 @@ async def async_main():
             idx_frame = int(elapsed * 12) % len(spinner.frames)
             frame = spinner.frames[idx_frame]
 
-
             return ANSI(f"  \033[38;5;51m{frame}\033[0m \033[38;5;250m{display_msg}\033[0m \033[38;5;141m[{elapsed:.1f}s]\033[0m")
 
         prompt_message = ANSI("  \033[38;5;51m❯\033[0m ")
@@ -150,7 +169,7 @@ async def async_main():
         async def agent_worker():
             while True:
                 user_input = await task_queue.get()
-                if user_input.lower() in ["/exit", "/quit"]:
+                if isinstance(user_input, str) and user_input.lower() in ["/exit", "/quit"]:
                     task_queue.task_done()
                     break
 
@@ -161,9 +180,24 @@ async def async_main():
                 spinner.is_spinning = True
                 spinner.is_tool_calling = False
 
-                inputs = {"messages": [HumanMessage(content=user_input)]}
+                input_message = (
+                    user_input
+                    if isinstance(user_input, HumanMessage)
+                    else HumanMessage(content=str(user_input))
+                )
+                inputs = {"messages": [input_message]}
+                state_before = await app.aget_state(config)
+                existing_message_ids = {
+                    message.id
+                    for message in state_before.values.get("messages", [])
+                    if message.id
+                }
                 try:
-                    async for event in app.astream(inputs, config=config, stream_mode="updates"):
+                    async for event in app.astream(
+                        inputs,
+                        config=config,
+                        stream_mode="updates",
+                    ):
                         for node_name, node_data in event.items():
                             if node_name == "supervisor":
                                 msgs = node_data.get("messages", [])
@@ -233,6 +267,14 @@ async def async_main():
 
                 except Exception as e:
                     spinner.is_spinning = False
+                    try:
+                        await rollback_failed_turn(
+                            app,
+                            config,
+                            existing_message_ids,
+                        )
+                    except Exception:
+                        pass
                     cprint(f"  \033[31m[ ⚠️ 引擎异常 : {e} ]\033[0m")
 
                 spinner.is_spinning = False
@@ -243,7 +285,6 @@ async def async_main():
             custom_style = Style.from_dict({
                 'bottom-toolbar': 'bg:default fg:default noreverse',
             })
-
             session = PromptSession(
                 bottom_toolbar=get_bottom_toolbar,
                 style=custom_style,
@@ -264,7 +305,10 @@ async def async_main():
 
             while True:
                 try:
-                    user_input = await session.prompt_async(prompt_message, placeholder=placeholder_text)
+                    user_input = await session.prompt_async(
+                        prompt_message,
+                        placeholder=placeholder_text,
+                    )
 
                     user_input = user_input.strip()
                     if not user_input:
