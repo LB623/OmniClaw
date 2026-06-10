@@ -1,20 +1,25 @@
-from typing import Any, Type
-from langchain_core.tools import BaseTool, tool
-from abc import ABC, abstractmethod
-import asyncio
+from typing import Any, Literal, Optional
+from langchain_core.tools import tool
 from pydantic import BaseModel
 
 omniclaw_tool = tool
 
 
-class OmniClawBaseTool(BaseTool, ABC):
-    name: str
-    description: str
-    args_schema: Type[BaseModel]
+class ToolResult(BaseModel):
+    """工具执行结果，Agent 可据此区分不同失败类型并决定下一步动作。"""
+    success: bool
+    content: str
+    error_type: Optional[Literal[
+        "permission", "not_found", "timeout", "validation", "execution_error"
+    ]] = None
 
-    @abstractmethod
-    def _run(self, **kwargs: Any) -> Any:
-        raise NotImplementedError("子类必须实现 _run 方法")
+    def to_string(self) -> str:
+        if self.success:
+            return self.content
+        tag = self.error_type or "unknown_error"
+        return f"[ERROR|{tag}] {self.content}"
 
-    async def _arun(self, **kwargs: Any) -> Any:
-        return await asyncio.to_thread(self._run, **kwargs)
+
+def make_error(error_type: str, message: str) -> str:
+    """快速构建结构化错误字符串，不对成功路径返回值做侵入改动。"""
+    return ToolResult(success=False, error_type=error_type, content=message).to_string()

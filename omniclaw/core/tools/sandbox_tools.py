@@ -1,7 +1,7 @@
 import os
 import shlex
 import subprocess
-from .base import omniclaw_tool
+from .base import omniclaw_tool, make_error
 from .command_policy import RiskLevel, evaluate_command
 from ..config import OFFICE_DIR
 import platform
@@ -48,8 +48,10 @@ def list_office_files(sub_dir: str = "") -> str:
             result.append(f"{item_type} {item}")
 
         return "\n".join(result)
+    except PermissionError as e:
+        return make_error("permission", str(e))
     except Exception as e:
-        return str(e)
+        return make_error("execution_error", str(e))
 
 @omniclaw_tool
 def read_office_file(filepath: str) -> str:
@@ -67,8 +69,12 @@ def read_office_file(filepath: str) -> str:
             if len(content) > 10000:
                 return content[:10000] + "\n\n...[内容过长，已被安全截断]..."
             return content
+    except PermissionError as e:
+        return make_error("permission", str(e))
+    except FileNotFoundError:
+        return make_error("not_found", f"文件不存在：{filepath}")
     except Exception as e:
-        return str(e)
+        return make_error("execution_error", str(e))
 
 @omniclaw_tool
 def write_office_file(filepath: str, content: str, mode: str = "w") -> str:
@@ -103,8 +109,10 @@ def write_office_file(filepath: str, content: str, mode: str = "w") -> str:
 
         action = "覆盖/新建" if mode == "w" else "追加"
         return f" ● 成功以 {action} 模式写入文件：{filepath} (共 {len(content)} 字符)"
+    except PermissionError as e:
+        return make_error("permission", str(e))
     except Exception as e:
-        return str(e)
+        return make_error("execution_error", str(e))
 
 
 @omniclaw_tool
@@ -122,14 +130,14 @@ def execute_office_shell(command: str) -> str:
     try:
         decision = evaluate_command(command, OFFICE_DIR)
         if decision.level == RiskLevel.DENY:
-            return (
-                f"❌ 权限拒绝：{decision.reason}\n"
+            return make_error("permission",
+                f"权限拒绝：{decision.reason}\n"
                 f"规则：{decision.matched_rule}\n"
                 f"命令哈希：{decision.command_hash}"
             )
         if decision.level == RiskLevel.REQUIRE_CONFIRM:
-            return (
-                f"⚠️ 高风险命令尚未执行：{decision.reason}\n"
+            return make_error("permission",
+                f"高风险命令尚未执行：{decision.reason}\n"
                 "当前版本尚未启用真人审批流程，因此该命令被安全阻断。\n"
                 f"规则：{decision.matched_rule}\n"
                 f"命令哈希：{decision.command_hash}"
@@ -169,6 +177,6 @@ def execute_office_shell(command: str) -> str:
         return output
 
     except subprocess.TimeoutExpired:
-        return "❌ 严重错误：命令执行超时（60s）被熔断！请检查是否有阻塞式交互。"
+        return make_error("timeout", "命令执行超时（60s）被熔断！请检查是否有阻塞式交互。")
     except Exception as e:
-        return f"❌ 执行异常：{str(e)}"
+        return make_error("execution_error", str(e))

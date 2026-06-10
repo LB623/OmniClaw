@@ -229,7 +229,7 @@ async def async_main():
                                         content = str(text).strip()
                                         if content:
                                             cprint("  \033[1m✦ OmniClaw\033[0m")
-                                            md = Markdown(content)
+                                            md = Markdown(content, code_theme="ansi_dark")
                                             with rich_console.capture() as capture:
                                                 rich_console.print(Padding(md, (0, 0, 0, 4)))
                                             rendered_text = capture.get()

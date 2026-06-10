@@ -8,8 +8,12 @@ load_dotenv()
 COMPATIBLE_BASE_URLS = {
     "aliyun": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "minimax": "https://api.minimax.chat/v1",
+    "moonshot": "https://api.moonshot.cn/v1",
+    "siliconflow": "https://api.siliconflow.cn/v1",
+    "tencent": "https://api.hunyuan.cloud.tencent.com/v1",
     "z.ai": "https://open.bigmodel.cn/api/paas/v4",
-    "tencent": "https://api.hunyuan.cloud.tencent.com/v1"
 }
 
 def get_provider(
