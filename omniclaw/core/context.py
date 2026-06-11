@@ -22,8 +22,7 @@ def trim_context_messages(messages: list[BaseMessage], trigger_turns: int = 8, k
                 turns.append(current_turn)
             current_turn = [msg]
         else:
-            if current_turn:
-                current_turn.append(msg)
+            current_turn.append(msg)
 
     if current_turn:
         turns.append(current_turn)

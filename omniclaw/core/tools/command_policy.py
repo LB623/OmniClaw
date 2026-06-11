@@ -143,16 +143,8 @@ def _decision(
     )
 
 
-def _is_within_office(path: str, office_dir: str) -> bool:
-    base_dir = os.path.realpath(office_dir)
-    target_path = os.path.realpath(os.path.join(base_dir, path))
-    try:
-        return os.path.commonpath([base_dir, target_path]) == base_dir
-    except ValueError:
-        return False
-
-
 def _contains_external_path(arguments: Iterable[str], office_dir: str) -> bool:
+    real_office = os.path.realpath(office_dir)
     for argument in arguments:
         if not argument or argument == "-":
             continue
@@ -172,17 +164,9 @@ def _contains_external_path(arguments: Iterable[str], office_dir: str) -> bool:
         ):
             return True
 
-        path_parts = re.split(r"[\\/]+", path_candidate)
-        if ".." in path_parts:
-            return True
-
-        candidate = os.path.join(office_dir, path_candidate)
-        if (
-            os.path.lexists(candidate)
-            or "/" in path_candidate
-            or "\\" in path_candidate
-            or path_candidate.startswith(".")
-        ) and not _is_within_office(path_candidate, office_dir):
+        # 用 realpath 做前缀匹配，比 commonpath 更可靠
+        resolved = os.path.realpath(os.path.join(office_dir, path_candidate))
+        if not resolved.startswith(real_office + os.sep) and resolved != real_office:
             return True
     return False
 

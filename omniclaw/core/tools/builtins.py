@@ -1,10 +1,9 @@
 from datetime import datetime
 from .base import omniclaw_tool, make_error
 import os
-import json
 import uuid
-import threading
-from ..config import MEMORY_DIR, TASKS_FILE
+from ..config import MEMORY_DIR
+from ..task_store import tasks_lock, read_tasks, write_tasks, TASKS_FILE  # TASKS_FILE 保持向后兼容
 from .sandbox_tools import (
     list_office_files,
     read_office_file,
@@ -13,7 +12,6 @@ from .sandbox_tools import (
 )
 
 
-tasks_lock = threading.Lock()
 PROFILE_PATH = os.path.join(MEMORY_DIR, "user_profile.md")
 
 
@@ -110,31 +108,19 @@ def schedule_task(target_time: str, description: str, repeat: str = None, repeat
             f" 你传入的是：{target_time}"
         )
 
-    with tasks_lock:
-        tasks = []
-        if os.path.exists(TASKS_FILE):
-            try:
-                with open(TASKS_FILE, "r", encoding="utf-8") as f:
-                    content = f.read().strip()
-                    if content:
-                        tasks = json.loads(content)
-            except Exception as e:
-                return make_error("execution_error", f"设定失败：读取任务队列异常 {str(e)}")
+    tasks = read_tasks()
 
-        new_task = {
-            "id": str(uuid.uuid4())[:8],
-            "target_time": target_time,
-            "description": description,
-            "repeat": repeat,
-            "repeat_count": repeat_count
-        }
-        tasks.append(new_task)
+    new_task = {
+        "id": str(uuid.uuid4())[:8],
+        "target_time": target_time,
+        "description": description,
+        "repeat": repeat,
+        "repeat_count": repeat_count
+    }
+    tasks.append(new_task)
 
-        try:
-            with open(TASKS_FILE, "w", encoding="utf-8") as f:
-                json.dump(tasks, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            return make_error("execution_error", f"设定失败：写入任务队列异常 {str(e)}")
+    if not write_tasks(tasks):
+        return make_error("execution_error", "设定失败：写入任务队列异常")
 
     msg = f" 任务已成功加入队列。首发时间：{target_time} | 任务：{description}"
     if repeat:
@@ -148,28 +134,17 @@ def list_scheduled_tasks() -> str:
     查看当前所有待处理的定时任务列表。
     当用户询问"我都有哪些任务"、"查一下闹钟"、"刚才定了什么"时调用此工具。
     """
-    with tasks_lock:
-        if not os.path.exists(TASKS_FILE):
-            return "当前没有任何定时任务。"
+    tasks = read_tasks()
 
-        try:
-            with open(TASKS_FILE, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                if not content:
-                    return "任务列表为空。"
-                tasks = json.loads(content)
+    if not tasks:
+        return "当前没有任何定时任务。"
 
-            if not tasks:
-                return "当前没有任何定时任务。"
+    tasks.sort(key=lambda x: x['target_time'])
 
-            tasks.sort(key=lambda x: x['target_time'])
-
-            res = " 当前待执行任务列表：\n"
-            for t in tasks:
-                res += f"- [ID: {t['id']}] 时间: {t['target_time']} | 任务: {t['description']}\n"
-            return res
-        except Exception as e:
-            return make_error("execution_error", f"查询失败：{str(e)}")
+    res = " 当前待执行任务列表：\n"
+    for t in tasks:
+        res += f"- [ID: {t['id']}] 时间: {t['target_time']} | 任务: {t['description']}\n"
+    return res
 
 
 @omniclaw_tool
@@ -190,26 +165,20 @@ def delete_scheduled_task(task_id: str) -> str:
     严禁自作主张执行批量删除。
     """
 
-    with tasks_lock:
-        if not os.path.exists(TASKS_FILE):
-            return make_error("not_found", "删除失败：任务列表文件不存在。")
+    tasks = read_tasks()
 
-        try:
-            with open(TASKS_FILE, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                tasks = json.loads(content) if content else []
+    if not tasks:
+        return make_error("not_found", "删除失败：任务列表为空。")
 
-            new_tasks = [t for t in tasks if t['id'] != task_id]
+    new_tasks = [t for t in tasks if t['id'] != task_id]
 
-            if len(new_tasks) == len(tasks):
-                return make_error("not_found", f"删除失败：未找到 ID 为 {task_id} 的任务。")
+    if len(new_tasks) == len(tasks):
+        return make_error("not_found", f"删除失败：未找到 ID 为 {task_id} 的任务。")
 
-            with open(TASKS_FILE, "w", encoding="utf-8") as f:
-                json.dump(new_tasks, f, ensure_ascii=False, indent=2)
+    if not write_tasks(new_tasks):
+        return make_error("execution_error", "删除失败：写入任务队列异常")
 
-            return f" 任务 [ID: {task_id}] 已成功取消。"
-        except Exception as e:
-            return make_error("execution_error", f"操作异常：{str(e)}")
+    return f" 任务 [ID: {task_id}] 已成功取消。"
 
 
 @omniclaw_tool
@@ -229,44 +198,39 @@ def modify_scheduled_task(task_id: str, new_time: str = None, new_description: s
     必须在用户回复"全部"或者指定了具体编号后，你才能继续操作！修改任务并非小事,这是为了安全！！
     """
 
-    with tasks_lock:
-        if not os.path.exists(TASKS_FILE):
-            return make_error("not_found", "修改失败：任务列表为空。")
+    tasks = read_tasks()
 
-        try:
-            with open(TASKS_FILE, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                tasks = json.loads(content) if content else []
+    if not tasks:
+        return make_error("not_found", "修改失败：任务列表为空。")
 
-            found = False
-            for t in tasks:
-                if t['id'] == task_id:
-                    if new_time:
-                        parsed_new_time = datetime.strptime(new_time, "%Y-%m-%d %H:%M:%S")
-                        now = datetime.now()
-                        if parsed_new_time <= now:
-                            return make_error("validation",
-                                f"修改失败：new_time 必须晚于当前时间。"
-                                f" 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}，"
-                                f" 你传入的是：{new_time}"
-                            )
-                        t['target_time'] = new_time
-                    if new_description:
-                        t['description'] = new_description
-                    found = True
-                    break
+    found = False
+    for t in tasks:
+        if t['id'] == task_id:
+            if new_time:
+                try:
+                    parsed_new_time = datetime.strptime(new_time, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    return make_error("validation", "修改失败：时间格式错误。")
+                now = datetime.now()
+                if parsed_new_time <= now:
+                    return make_error("validation",
+                        f"修改失败：new_time 必须晚于当前时间。"
+                        f" 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}，"
+                        f" 你传入的是：{new_time}"
+                    )
+                t['target_time'] = new_time
+            if new_description:
+                t['description'] = new_description
+            found = True
+            break
 
-            if not found:
-                return make_error("not_found", f"修改失败：未找到 ID 为 {task_id} 的任务。")
+    if not found:
+        return make_error("not_found", f"修改失败：未找到 ID 为 {task_id} 的任务。")
 
-            with open(TASKS_FILE, "w", encoding="utf-8") as f:
-                json.dump(tasks, f, ensure_ascii=False, indent=2)
+    if not write_tasks(tasks):
+        return make_error("execution_error", "修改失败：写入任务队列异常")
 
-            return f" 任务 [ID: {task_id}] 已成功更新。"
-        except ValueError:
-            return make_error("validation", "修改失败：时间格式错误。")
-        except Exception as e:
-            return make_error("execution_error", f"操作异常：{str(e)}")
+    return f" 任务 [ID: {task_id}] 已成功更新。"
 
 
 BUILTIN_TOOLS = [

@@ -1,7 +1,4 @@
 import os
-from dotenv import load_dotenv
-
-load_dotenv()
 
 CORE_DIR = os.path.dirname(os.path.abspath(__file__))
 PACKAGE_DIR = os.path.dirname(CORE_DIR)
@@ -17,5 +14,10 @@ OFFICE_DIR = os.path.join(WORKSPACE_DIR, "office")
 SKILLS_DIR = os.path.join(OFFICE_DIR, "skills")
 TASKS_FILE = os.path.join(WORKSPACE_DIR, "tasks.json")
 
-for d in [WORKSPACE_DIR, MEMORY_DIR, PERSONAS_DIR, SCRIPTS_DIR, OFFICE_DIR, SKILLS_DIR]:
-    os.makedirs(d, exist_ok=True)
+_WORKSPACE_DIRS = [WORKSPACE_DIR, MEMORY_DIR, PERSONAS_DIR, SCRIPTS_DIR, OFFICE_DIR, SKILLS_DIR]
+
+
+def ensure_workspace() -> None:
+    """按需创建工作区目录，仅在首次调用时执行实际 I/O。"""
+    for d in _WORKSPACE_DIRS:
+        os.makedirs(d, exist_ok=True)

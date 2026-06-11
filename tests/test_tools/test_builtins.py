@@ -97,6 +97,8 @@ class TestScheduleTask:
         future = datetime.now() + timedelta(days=1)
         future_str = future.strftime("%Y-%m-%d %H:%M:%S")
 
+        import omniclaw.core.task_store as task_store
+        task_store.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
         result = schedule_task.invoke({
@@ -114,12 +116,16 @@ class TestScheduleTask:
 class TestListScheduledTasks:
     def test_returns_empty_when_no_tasks(self, temp_tasks_file):
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
+        task_store.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
         result = list_scheduled_tasks.invoke({})
         assert "没有" in result or "为空" in result
 
     def test_lists_tasks(self, temp_tasks_file):
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
+        task_store.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
         with open(temp_tasks_file, "w") as f:
@@ -137,6 +143,8 @@ class TestListScheduledTasks:
 class TestDeleteScheduledTask:
     def test_delete_existing_task(self, temp_tasks_file):
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
+        task_store.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
         with open(temp_tasks_file, "w") as f:
@@ -155,6 +163,8 @@ class TestDeleteScheduledTask:
 
     def test_delete_nonexistent_returns_error(self, temp_tasks_file):
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
+        task_store.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
         result = delete_scheduled_task.invoke({"task_id": "nonexistent"})
@@ -164,6 +174,8 @@ class TestDeleteScheduledTask:
 class TestModifyScheduledTask:
     def test_modify_description(self, temp_tasks_file):
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
+        task_store.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
         with open(temp_tasks_file, "w") as f:

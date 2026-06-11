@@ -1,9 +1,13 @@
 import os
 import json
+import signal
 import threading
 import queue
 import atexit
 from datetime import datetime, timezone
+
+_MAX_QUEUE_SIZE = 5000
+_SHUTDOWN_TIMEOUT = 3.0
 
 
 class JSONLEventLogger:
@@ -21,11 +25,20 @@ class JSONLEventLogger:
         self.log_dir = log_dir
         os.makedirs(self.log_dir, exist_ok=True)
 
-        self.log_queue = queue.Queue()
+        self.log_queue = queue.Queue(maxsize=_MAX_QUEUE_SIZE)
+        self._dropped_count = 0
         self.worker_thread = threading.Thread(target=self._write_loop, daemon=True)
         self.worker_thread.start()
 
         atexit.register(self.shutdown)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, self._signal_handler)
+            except (ValueError, OSError):
+                pass  # 非主线程无法注册信号处理器
+
+    def _signal_handler(self, signum, frame):
+        self.shutdown()
 
     def _write_loop(self):
         while True:
@@ -57,11 +70,22 @@ class JSONLEventLogger:
             **kwargs
         }
 
-        self.log_queue.put(log_item)
+        try:
+            self.log_queue.put_nowait(log_item)
+        except queue.Full:
+            self._dropped_count += 1
+            if self._dropped_count % 100 == 1:
+                print(f"[Logger Warning] 队列已满，已丢弃 {self._dropped_count} 条日志")
 
     def shutdown(self):
-        self.log_queue.put(None)
-        self.log_queue.join()
+        try:
+            self.log_queue.put_nowait(None)
+        except queue.Full:
+            pass  # 队列已满，尽力而为
+        try:
+            self.log_queue.join(timeout=_SHUTDOWN_TIMEOUT)
+        except Exception:
+            pass
 
 
 audit_logger = JSONLEventLogger()

@@ -16,12 +16,12 @@ def _get_safe_path(relative_path: str) -> str:
 
     base_dir = os.path.realpath(OFFICE_DIR)
     target_path = os.path.realpath(os.path.join(base_dir, relative_path))
+    # 使用 relpath 而非 commonpath：防止大小写不敏感文件系统绕过
     try:
-        is_within_office = os.path.commonpath([base_dir, target_path]) == base_dir
+        rel = os.path.relpath(target_path, base_dir)
     except ValueError:
-        is_within_office = False
-
-    if not is_within_office:
+        raise PermissionError(f"越权拦截：无法解析路径 '{relative_path}'。")
+    if rel.startswith("..") or os.path.isabs(rel):
         raise PermissionError(f"越权拦截：你试图访问沙盒外的路径 '{relative_path}'！你只能在 office 工位内活动。")
 
     return target_path
@@ -102,10 +102,7 @@ def write_office_file(filepath: str, content: str, mode: str = "w") -> str:
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
         with open(target_path, mode, encoding="utf-8") as f:
-            if mode == "a" and not content.startswith("\n"):
-                f.write("\n" + content)
-            else:
-                f.write(content)
+            f.write(content)
 
         action = "覆盖/新建" if mode == "w" else "追加"
         return f" ● 成功以 {action} 模式写入文件：{filepath} (共 {len(content)} 字符)"

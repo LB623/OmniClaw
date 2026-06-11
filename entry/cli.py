@@ -6,18 +6,13 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.status import Status
 from dotenv import set_key, load_dotenv, unset_key
-import sys
 
 from omniclaw.core.provider import get_provider
 from langchain_core.messages import HumanMessage
 
 ENTRY_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(ENTRY_DIR)
-
-os.chdir(PROJECT_ROOT)
-
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
 
 app = typer.Typer(help="OmniClaw - 多 Agent 智能终端")
 console = Console()
@@ -31,8 +26,6 @@ omni_style = questionary.Style([
     ('selected', 'fg:#5ac8fa'),
     ('instruction', 'fg:#808080 dim'),
 ])
-
-ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
 
 @app.command("config")
 def config_wizard():
@@ -178,6 +171,9 @@ def _show_boot_error():
 
 @app.command("run")
 def run_agent():
+    # 将 CWD 切换到项目根目录，确保 workspace/ 等路径解析正确
+    os.chdir(PROJECT_ROOT)
+
     load_dotenv(ENV_PATH)
     provider = os.getenv("DEFAULT_PROVIDER")
     model = os.getenv("DEFAULT_MODEL")

@@ -119,22 +119,26 @@ def tail_f(filepath):
             time.sleep(0.5)
             yield None
 
+    # 初次加载：从文件末尾倒读最多 50KB，避免全量加载大文件
+    with open(filepath, 'rb') as f:
+        f.seek(0, 2)
+        file_size = f.tell()
+        read_start = max(0, file_size - 50000)
+        f.seek(read_start)
+        raw = f.read().decode('utf-8', errors='replace')
+    for line in raw.splitlines()[-50:]:
+        yield line
+
+    state.events.append("[dim cyan]✦ 监控网络已连接，开始实时监听...[/dim cyan]")
+
+    # Follow 模式：500ms 轮询，避免 10Hz 忙等待
     with open(filepath, 'r', encoding='utf-8') as f:
-        # 使用 readlines() 避免迭代器的预读取 buffer 破坏 readline 的尾随
-        lines = f.readlines()
-        for line in lines[-50:]:
-            yield line
-            
-        state.events.append("[dim cyan]✦ 监控网络已连接，开始实时监听...[/dim cyan]")
-        
-        # 确保指针在真正的文件末尾，清除可能的 EOF 状态
         f.seek(0, 2)
         while True:
-            # 有些系统需要 seek 来刷新 EOF 标志
             where = f.tell()
             line = f.readline()
             if not line:
-                time.sleep(0.1)
+                time.sleep(0.5)
                 f.seek(where)
                 yield None
             else:

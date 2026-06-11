@@ -12,6 +12,7 @@ from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.styles import Style
 from prompt_toolkit.application import get_app
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.completion import Completer, Completion
 
 from rich.console import Console
 from rich.markdown import Markdown
@@ -26,6 +27,7 @@ rich_console = Console(theme=rich_theme, force_terminal=True, color_system="true
 
 from omniclaw.core.agent import create_agent_app
 from omniclaw.core.config import DB_PATH
+from omniclaw.core.config import ensure_workspace
 from omniclaw.core.bus import task_queue
 from omniclaw.core.heartbeat import pacemaker_loop
 
@@ -37,6 +39,9 @@ def type_line(text: str, delay: float = 0.008):
         print(ch, end='', flush=True)
         time.sleep(delay)
     print()
+
+def cprint(text="", end="\n"):
+    print_formatted_text(ANSI(str(text)), end=end)
 
 def print_banner(provider: str, model: str):
     clear_screen()
@@ -65,12 +70,8 @@ def print_banner(provider: str, model: str):
   ╚═════╝╚══════╝╚═╝  ╚═╝ ╚══╝╚══╝
 {RESET}"""
 
-    print(logo)
-    print(f"  {SILVER}Welcome to OmniClaw.\n  Ready to assist.  ( Active Model: {provider} / {model} ){RESET}\n")
-
-
-def cprint(text="", end="\n"):
-    print_formatted_text(ANSI(str(text)), end=end)
+    cprint(logo)
+    cprint(f"  {SILVER}Welcome to OmniClaw.\n  Ready to assist.  ( Active Model: {provider} / {model} ){RESET}\n")
 
 
 async def rollback_failed_turn(app, config, existing_message_ids: set[str]) -> None:
@@ -92,6 +93,8 @@ async def async_main():
     from dotenv import load_dotenv
     env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
     load_dotenv(env_path)
+
+    ensure_workspace()
 
     current_provider = os.getenv("DEFAULT_PROVIDER", "aliyun")
     current_model = os.getenv("DEFAULT_MODEL", "glm-5")
@@ -124,6 +127,7 @@ async def async_main():
             tool_msg = ""
 
         spinner = SpinnerState()
+        redraw_event = asyncio.Event()
 
         # 单 Agent 架构使用新线程 ID，避免加载旧 Supervisor-Worker 状态
         thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v4_single_agent")
@@ -165,6 +169,7 @@ async def async_main():
                 spinner.start_time = time.time()
                 spinner.is_spinning = True
                 spinner.is_tool_calling = False
+                redraw_event.set()
 
                 input_message = (
                     user_input
@@ -225,6 +230,7 @@ async def async_main():
 
                                 if final_texts:
                                     spinner.is_spinning = False
+                                    redraw_event.clear()
                                     for text in final_texts:
                                         content = str(text).strip()
                                         if content:
@@ -247,6 +253,7 @@ async def async_main():
 
                 except Exception as e:
                     spinner.is_spinning = False
+                    redraw_event.clear()
                     try:
                         await rollback_failed_turn(
                             app,
@@ -258,15 +265,35 @@ async def async_main():
                     cprint(f"  \033[31m[ ⚠️ 引擎异常 : {e} ]\033[0m")
 
                 spinner.is_spinning = False
+                redraw_event.clear()
                 cprint()
                 task_queue.task_done()
 
         async def user_input_loop():
             custom_style = Style.from_dict({
                 'bottom-toolbar': 'bg:default fg:default noreverse',
+                'completion-menu.completion': 'bg:#2b2b2b fg:#5ac8fa',
+                'completion-menu.completion.current': 'bg:#5ac8fa fg:#1e1e1e bold',
+                'completion-menu.meta.completion': 'bg:#2b2b2b fg:#808080',
+                'completion-menu.meta.completion.current': 'bg:#5ac8fa fg:#333333',
             })
             
             bindings = KeyBindings()
+            @bindings.add('backspace')
+            def _(event):
+                b = event.current_buffer
+                if b.selection_state:
+                    b.delete_selection()
+                elif b.cursor_position > 0:
+                    b.delete_before_cursor(1)
+                
+                # 强制触发补全 (解决 prompt_toolkit 退格时吞掉菜单的 bug)
+                import re
+                text = b.document.text_before_cursor
+                match = re.search(r'\S+$', text)
+                if match and match.group(0).startswith('/'):
+                    b.start_completion(select_first=False)
+
             @bindings.add('enter')
             def _(event):
                 event.current_buffer.validate_and_handle()
@@ -275,23 +302,58 @@ async def async_main():
             def _(event):
                 event.current_buffer.insert_text('\n')
                 
+            import re
+            class SlashCommandCompleter(Completer):
+                def __init__(self):
+                    self.commands = {
+                        '/clear': '清空屏幕 (保留上下文)',
+                        '/exit': '保存记忆并休眠退出',
+                        '/quit': '保存记忆并休眠退出',
+                        '/help': '查看所有可用快捷命令'
+                    }
+
+                def get_completions(self, document, complete_event):
+                    text = document.text_before_cursor
+                    # 精准提取光标前正在输入的连续字符（比如 "/ex"）
+                    match = re.search(r'\S+$', text)
+                    if not match:
+                        return
+                        
+                    current_word = match.group(0)
+                    if not current_word.startswith('/'):
+                        return
+                        
+                    current_word = current_word.lower()
+                    for cmd, desc in self.commands.items():
+                        if cmd.startswith(current_word):
+                            yield Completion(
+                                cmd,
+                                start_position=-len(current_word),
+                                display_meta=desc
+                            )
+
+            slash_completer = SlashCommandCompleter()
+
             session = PromptSession(
                 bottom_toolbar=get_bottom_toolbar,
                 style=custom_style,
                 erase_when_done=True,
                 reserve_space_for_menu=0,
                 key_bindings=bindings,
-                multiline=True
+                multiline=True,
+                completer=slash_completer,
+                complete_while_typing=True
             )
 
             async def redraw_timer():
                 while True:
-                    if spinner.is_spinning:
+                    await redraw_event.wait()
+                    while spinner.is_spinning:
                         try:
                             get_app().invalidate()
                         except Exception:
                             pass
-                    await asyncio.sleep(0.08)
+                        await asyncio.sleep(0.08)
 
             redraw_task = asyncio.create_task(redraw_timer())
 
@@ -306,6 +368,27 @@ async def async_main():
                     if not user_input:
                         continue
 
+                    # 本地命令拦截
+                    if user_input.startswith("/"):
+                        cmd = user_input.lower()
+                        if cmd in ["/exit", "/quit"]:
+                            cprint("  \033[38;5;141m✦ 记忆已固化，OmniClaw 进入休眠。\033[0m")
+                            await task_queue.put("/exit")
+                            break
+                        elif cmd == "/clear":
+                            clear_screen()
+                            print_banner(current_provider, current_model)
+                            continue
+                        elif cmd == "/help":
+                            cprint("  \033[38;5;250m✦ 可用快捷命令:\033[0m")
+                            cprint("    \033[38;5;75m/clear\033[0m : 清空当前屏幕显示 (不清除记忆上下文)")
+                            cprint("    \033[38;5;75m/exit \033[0m : 保存记忆并退出程序")
+                            cprint("    \033[38;5;75m/help \033[0m : 显示此帮助信息\n")
+                            continue
+                        else:
+                            cprint(f"  \033[38;5;161m✦ 未知命令: {cmd}。输入 /help 查看可用命令。\033[0m\n")
+                            continue
+
                     # 针对多行输入的显示优化
                     lines = user_input.split('\n')
                     if len(lines) > 1:
@@ -318,9 +401,6 @@ async def async_main():
                         cprint(f"\033[48;2;38;38;38m\033[38;5;255m{padded_bubble}\033[0m\n")
 
                     await task_queue.put(user_input)
-                    if user_input.lower() in ["/exit", "/quit"]:
-                        cprint("  \033[38;5;141m✦ 记忆已固化，OmniClaw 进入休眠。\033[0m")
-                        break
 
                 except (KeyboardInterrupt, EOFError):
                     cprint("\n  \033[38;5;141m✦ 强制中断，OmniClaw 进入休眠。\033[0m")

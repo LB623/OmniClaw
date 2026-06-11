@@ -22,8 +22,10 @@ class TestPacemakerLoop:
         """Should not crash when no tasks file exists."""
         import omniclaw.core.heartbeat as hb
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
 
         nonexistent = os.path.join(temp_workspace, "nonexistent.json")
+        task_store.TASKS_FILE = nonexistent
         hb.TASKS_FILE = nonexistent
         builtins.TASKS_FILE = nonexistent
 
@@ -43,7 +45,9 @@ class TestPacemakerLoop:
         """Tasks set in the far future should not be triggered."""
         import omniclaw.core.heartbeat as hb
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
 
+        task_store.TASKS_FILE = temp_tasks_file
         hb.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
@@ -70,7 +74,9 @@ class TestPacemakerLoop:
         """Past-due tasks should be triggered and queued."""
         import omniclaw.core.heartbeat as hb
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
 
+        task_store.TASKS_FILE = temp_tasks_file
         hb.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
@@ -106,7 +112,9 @@ class TestPacemakerLoop:
         """Daily repeat tasks should be rescheduled after triggering."""
         import omniclaw.core.heartbeat as hb
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
 
+        task_store.TASKS_FILE = temp_tasks_file
         hb.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
@@ -141,7 +149,9 @@ class TestPacemakerLoop:
         """Empty task list should not cause errors."""
         import omniclaw.core.heartbeat as hb
         import omniclaw.core.tools.builtins as builtins
+        import omniclaw.core.task_store as task_store
 
+        task_store.TASKS_FILE = temp_tasks_file
         hb.TASKS_FILE = temp_tasks_file
         builtins.TASKS_FILE = temp_tasks_file
 
