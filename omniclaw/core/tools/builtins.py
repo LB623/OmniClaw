@@ -1,9 +1,10 @@
 from datetime import datetime
 from .base import omniclaw_tool, make_error
+from .safe_math import SafeMathError, evaluate_math_expression
 import os
 import uuid
 from ..config import MEMORY_DIR
-from ..task_store import tasks_lock, read_tasks, write_tasks, TASKS_FILE  # TASKS_FILE 保持向后兼容
+from ..task_store import create_task, delete_task, read_tasks, update_task
 from .sandbox_tools import (
     list_office_files,
     read_office_file,
@@ -62,12 +63,12 @@ def calculator(expression: str) -> str:
     """
     一个简单的数学计算器。
     用于计算基础的数学表达式，例如: '3 * 5' 或 '100 / 4'。
-    注意：参数 expression 必须是一个合法的 Python 数学表达式字符串。
+    仅支持数字、括号、+、-、*、/、//、%、** 和一元正负号。
     """
     try:
-        result = eval(expression, {"__builtins__": {}}, {})
+        result = evaluate_math_expression(expression)
         return f"表达式 '{expression}' 的计算结果是: {result}"
-    except Exception as e:
+    except SafeMathError as e:
         return make_error("validation", f"计算出错，请检查表达式格式。错误信息: {str(e)}")
 
 
@@ -79,7 +80,7 @@ def schedule_task(target_time: str, description: str, repeat: str = None, repeat
     参数 description 是需要执行的动作或要说的话。
 
     【高级循环功能】：
-    - repeat (可选): 设置重复频率。可选值为 "hourly", "daily", "weekly"。如果不重复请留空。
+    - repeat (可选): 设置重复频率。可选值为 "hourly", "daily", "weekly", "monthly"。如果不重复请留空。
     - repeat_count (可选): 结合 repeat 使用，表示一共需要触发几次。
 
     【案例教学】：
@@ -108,7 +109,18 @@ def schedule_task(target_time: str, description: str, repeat: str = None, repeat
             f" 你传入的是：{target_time}"
         )
 
-    tasks = read_tasks()
+    valid_repeats = {"hourly", "daily", "weekly", "monthly"}
+    if repeat is not None and repeat not in valid_repeats:
+        return make_error(
+            "validation",
+            f"设定失败：repeat 必须是 {sorted(valid_repeats)} 之一。",
+        )
+    if repeat_count is not None and (
+        not isinstance(repeat_count, int) or repeat_count <= 0
+    ):
+        return make_error("validation", "设定失败：repeat_count 必须是正整数。")
+    if repeat is None and repeat_count is not None:
+        return make_error("validation", "设定失败：repeat_count 必须与 repeat 同时使用。")
 
     new_task = {
         "id": str(uuid.uuid4())[:8],
@@ -117,10 +129,8 @@ def schedule_task(target_time: str, description: str, repeat: str = None, repeat
         "repeat": repeat,
         "repeat_count": repeat_count
     }
-    tasks.append(new_task)
-
-    if not write_tasks(tasks):
-        return make_error("execution_error", "设定失败：写入任务队列异常")
+    if not create_task(new_task):
+        return make_error("execution_error", "设定失败：写入 SQLite 任务库异常")
 
     msg = f" 任务已成功加入队列。首发时间：{target_time} | 任务：{description}"
     if repeat:
@@ -165,18 +175,8 @@ def delete_scheduled_task(task_id: str) -> str:
     严禁自作主张执行批量删除。
     """
 
-    tasks = read_tasks()
-
-    if not tasks:
-        return make_error("not_found", "删除失败：任务列表为空。")
-
-    new_tasks = [t for t in tasks if t['id'] != task_id]
-
-    if len(new_tasks) == len(tasks):
+    if not delete_task(task_id):
         return make_error("not_found", f"删除失败：未找到 ID 为 {task_id} 的任务。")
-
-    if not write_tasks(new_tasks):
-        return make_error("execution_error", "删除失败：写入任务队列异常")
 
     return f" 任务 [ID: {task_id}] 已成功取消。"
 
@@ -198,37 +198,28 @@ def modify_scheduled_task(task_id: str, new_time: str = None, new_description: s
     必须在用户回复"全部"或者指定了具体编号后，你才能继续操作！修改任务并非小事,这是为了安全！！
     """
 
-    tasks = read_tasks()
+    if new_time:
+        try:
+            parsed_new_time = datetime.strptime(new_time, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return make_error("validation", "修改失败：时间格式错误。")
+        now = datetime.now()
+        if parsed_new_time <= now:
+            return make_error("validation",
+                f"修改失败：new_time 必须晚于当前时间。"
+                f" 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}，"
+                f" 你传入的是：{new_time}"
+            )
 
-    if not tasks:
-        return make_error("not_found", "修改失败：任务列表为空。")
+    if not new_time and not new_description:
+        return make_error("validation", "修改失败：必须提供 new_time 或 new_description。")
 
-    found = False
-    for t in tasks:
-        if t['id'] == task_id:
-            if new_time:
-                try:
-                    parsed_new_time = datetime.strptime(new_time, "%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    return make_error("validation", "修改失败：时间格式错误。")
-                now = datetime.now()
-                if parsed_new_time <= now:
-                    return make_error("validation",
-                        f"修改失败：new_time 必须晚于当前时间。"
-                        f" 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}，"
-                        f" 你传入的是：{new_time}"
-                    )
-                t['target_time'] = new_time
-            if new_description:
-                t['description'] = new_description
-            found = True
-            break
-
-    if not found:
+    if not update_task(
+        task_id,
+        target_time=new_time,
+        description=new_description,
+    ):
         return make_error("not_found", f"修改失败：未找到 ID 为 {task_id} 的任务。")
-
-    if not write_tasks(tasks):
-        return make_error("execution_error", "修改失败：写入任务队列异常")
 
     return f" 任务 [ID: {task_id}] 已成功更新。"
 

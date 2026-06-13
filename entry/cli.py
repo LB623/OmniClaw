@@ -7,14 +7,19 @@ from rich.panel import Panel
 from rich.status import Status
 from dotenv import set_key, load_dotenv, unset_key
 
-from omniclaw.core.provider import get_provider
+from omniclaw.core.provider import (
+    PROVIDER_REGISTRY,
+    get_provider,
+    get_provider_spec,
+    validate_provider_environment,
+)
 from langchain_core.messages import HumanMessage
 
 ENTRY_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(ENTRY_DIR)
 ENV_PATH = os.path.join(PROJECT_ROOT, ".env")
 
-app = typer.Typer(help="OmniClaw - 多 Agent 智能终端")
+app = typer.Typer(help="OmniClaw - 单 Agent 智能终端")
 console = Console()
 
 omni_style = questionary.Style([
@@ -38,17 +43,13 @@ def config_wizard():
     provider_raw = questionary.select(
         "选择你的模型提供商 (Provider):",
         choices=[
-            "openai", 
-            "anthropic", 
-            "deepseek (openai compatible)",
-            "minimax (openai compatible)",
-            "aliyun (openai compatible)",
-            "tencent (openai compatible)", 
-            "moonshot (openai compatible)",
-            "siliconflow (openai compatible)",
-            "z.ai (openai compatible)", 
-            "other (openai compatible)", 
-            "ollama"
+            (
+                name
+                if spec.kind != "openai_compatible" or name == "openai"
+                else f"{name} (openai compatible)"
+            )
+            for name, spec in PROVIDER_REGISTRY.items()
+            if name != "dashscope"
         ],
         style=omni_style,
         instruction="(按上下键选择，回车确认)"
@@ -59,7 +60,8 @@ def config_wizard():
         return
 
     provider = provider_raw.split(" ")[0].strip()
-    is_openai_compatible = "openai" in provider_raw.lower()
+    provider_spec = get_provider_spec(provider)
+    is_openai_compatible = provider_spec.kind == "openai_compatible"
 
     model_name = questionary.text(
         "输入指定的模型型号 (如 gpt-4o-mini, qwen-max, glm-4 等):",
@@ -72,11 +74,8 @@ def config_wizard():
 
     api_key = ""
     env_key = ""
-    if provider != "ollama":
-        if is_openai_compatible:
-            env_key = "OPENAI_API_KEY"
-        elif provider == "anthropic":
-            env_key = "ANTHROPIC_API_KEY"
+    if provider_spec.api_key_env:
+        env_key = provider_spec.api_key_env
 
         api_key = questionary.password(
             f"输入你的 {env_key} (对应 {provider_raw}):",
@@ -115,10 +114,7 @@ def config_wizard():
             if env_key and api_key:
                 os.environ[env_key] = api_key
             if base_url:
-                if is_openai_compatible:
-                    os.environ["OPENAI_API_BASE"] = base_url
-                else:
-                    os.environ[f"{provider.upper()}_BASE_URL"] = base_url
+                os.environ[provider_spec.base_url_env] = base_url
 
             llm = get_provider(provider_name=provider, model_name=model_name)
             response = llm.invoke([HumanMessage(content="回复我'收到'。")])
@@ -139,15 +135,15 @@ def config_wizard():
     unset_key(ENV_PATH, "OPENAI_API_BASE")
     unset_key(ENV_PATH, "ANTHROPIC_BASE_URL")
     unset_key(ENV_PATH, "OLLAMA_BASE_URL")
+    for spec in PROVIDER_REGISTRY.values():
+        if spec.base_url_env:
+            unset_key(ENV_PATH, spec.base_url_env)
 
     if env_key and api_key:
         set_key(ENV_PATH, env_key, api_key)
 
     if base_url:
-        if is_openai_compatible:
-            set_key(ENV_PATH, "OPENAI_API_BASE", base_url)
-        else:
-            set_key(ENV_PATH, f"{provider.upper()}_BASE_URL", base_url)
+        set_key(ENV_PATH, provider_spec.base_url_env, base_url)
 
     set_key(ENV_PATH, "DEFAULT_PROVIDER", provider)
     set_key(ENV_PATH, "DEFAULT_MODEL", model_name)
@@ -180,16 +176,13 @@ def run_agent():
     if not provider or not model:
         _show_boot_error()
         raise typer.Exit()
-    if provider != "ollama":
-        if provider in ["openai", "aliyun", "z.ai", "tencent", "other"]:
-            if not os.getenv("OPENAI_API_KEY"):
-                _show_boot_error()
-                raise typer.Exit()
-
-        elif provider == "anthropic":
-            if not os.getenv("ANTHROPIC_API_KEY"):
-                _show_boot_error()
-                raise typer.Exit()
+    try:
+        valid, _missing_variable = validate_provider_environment(provider)
+    except ValueError:
+        valid = False
+    if not valid:
+        _show_boot_error()
+        raise typer.Exit()
 
     import entry.main as omniclaw_main
     omniclaw_main.main()

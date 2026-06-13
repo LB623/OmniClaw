@@ -3,7 +3,7 @@ import sys
 import time
 import asyncio
 import random
-from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage, AIMessage
+from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from prompt_toolkit import PromptSession, print_formatted_text
@@ -30,6 +30,17 @@ from omniclaw.core.config import DB_PATH
 from omniclaw.core.config import ensure_workspace
 from omniclaw.core.bus import task_queue
 from omniclaw.core.heartbeat import pacemaker_loop
+from omniclaw.core.logger import audit_logger
+from omniclaw.core.runtime import AgentSession, RuntimeEventType
+from omniclaw.core.runtime_status import (
+    clear_runtime_status,
+    write_runtime_status,
+)
+from omniclaw.core.thread_store import (
+    DEFAULT_THREAD_ID,
+    create_new_thread_id,
+    load_current_thread_id,
+)
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
@@ -74,21 +85,6 @@ def print_banner(provider: str, model: str):
     cprint(f"  {SILVER}Welcome to OmniClaw.\n  Ready to assist.  ( Active Model: {provider} / {model} ){RESET}\n")
 
 
-async def rollback_failed_turn(app, config, existing_message_ids: set[str]) -> None:
-    """移除失败调用写入 checkpoint 的本轮消息，避免污染后续对话。"""
-    snapshot = await app.aget_state(config)
-    removals = [
-        RemoveMessage(id=message.id)
-        for message in snapshot.values.get("messages", [])
-        if message.id and message.id not in existing_message_ids
-    ]
-    if removals:
-        await app.aupdate_state(
-            config,
-            {"messages": removals},
-        )
-
-
 async def async_main():
     from dotenv import load_dotenv
     env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
@@ -129,12 +125,20 @@ async def async_main():
         spinner = SpinnerState()
         redraw_event = asyncio.Event()
 
-        # 单 Agent 架构使用新线程 ID，避免加载旧 Supervisor-Worker 状态
-        thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v4_single_agent")
+        # 持久化当前线程指针；新线程使用唯一 ID 隔离 checkpoint 对话状态。
+        default_thread_id = os.getenv("OMNICLAW_THREAD_ID", DEFAULT_THREAD_ID)
+        thread_id = load_current_thread_id(default_thread_id)
         config = {
             "configurable": {"thread_id": thread_id},
             "recursion_limit": 30,
         }
+        agent_session = AgentSession(app, config)
+        worker_busy = asyncio.Event()
+        write_runtime_status(thread_id)
+        audit_logger.log_event(
+            thread_id=thread_id,
+            event="runtime_started",
+        )
 
 
         def get_bottom_toolbar():
@@ -159,7 +163,9 @@ async def async_main():
         async def agent_worker():
             while True:
                 user_input = await task_queue.get()
+                worker_busy.set()
                 if isinstance(user_input, str) and user_input.lower() in ["/exit", "/quit"]:
+                    worker_busy.clear()
                     task_queue.task_done()
                     break
 
@@ -171,105 +177,53 @@ async def async_main():
                 spinner.is_tool_calling = False
                 redraw_event.set()
 
-                input_message = (
-                    user_input
-                    if isinstance(user_input, HumanMessage)
-                    else HumanMessage(content=str(user_input))
-                )
-                inputs = {"messages": [input_message]}
-                state_before = await app.aget_state(config)
-                existing_message_ids = {
-                    message.id
-                    for message in state_before.values.get("messages", [])
-                    if message.id
-                }
-
-                # 记录本轮已展示的 message ID，避免重复输出
-                shown_message_ids: set = set()
-
                 try:
-                    async for event in app.astream(
-                        inputs,
-                        config=config,
-                        stream_mode="updates",
-                    ):
-                        for node_name, node_data in event.items():
-                            if node_name == "agent":
-                                msgs = node_data.get("messages", [])
-                                if not msgs:
-                                    continue
-
-                                # 检查是否有 tool calls
-                                has_tool_calls = False
-                                for msg in msgs:
-                                    if hasattr(msg, "tool_calls") and msg.tool_calls:
-                                        has_tool_calls = True
-                                        for tc in msg.tool_calls:
-                                            spinner.is_tool_calling = True
-                                            spinner.tool_msg = f"Executing Tool: {tc['name']}..."
-                                            # 我们不再在这里刷屏打印，只让底部的 Spinner 动态显示
-                                            # 等待 tools 节点执行完毕后，统一打印一行灰色折叠提示
-
-                                if has_tool_calls:
-                                    continue
-
-                                # 无 tool_calls → 最终文本回复，仅展示未展示过的
-                                final_texts = []
-                                for msg in msgs:
-                                    msg_id = getattr(msg, "id", None)
-                                    if msg_id and msg_id in shown_message_ids:
-                                        continue
-                                    if hasattr(msg, "content") and msg.content:
-                                        content = msg.content
-                                        # 跳过内部标记消息
-                                        if isinstance(content, str) and "[Supervisor" in content:
-                                            continue
-                                        final_texts.append(content)
-                                        if msg_id:
-                                            shown_message_ids.add(msg_id)
-
-                                if final_texts:
-                                    spinner.is_spinning = False
-                                    redraw_event.clear()
-                                    for text in final_texts:
-                                        content = str(text).strip()
-                                        if content:
-                                            cprint("  \033[1m✦ OmniClaw\033[0m")
-                                            md = Markdown(content, code_theme="ansi_dark")
-                                            with rich_console.capture() as capture:
-                                                rich_console.print(Padding(md, (0, 0, 0, 4)))
-                                            rendered_text = capture.get()
-                                            cprint(rendered_text, end="")
-                                            cprint("")
-
-                            elif node_name == "tools":
-                                spinner.is_tool_calling = False
-                                msgs = node_data.get("messages", [])
-                                for msg in msgs:
-                                    name = getattr(msg, "name", None)
-                                    if name:
-                                        cprint(f"  \033[38;5;242m[✓] 🔧 完成调用: {name}\033[0m")
+                    async for event in agent_session.stream(user_input):
+                        if event.type == RuntimeEventType.TOOL_STARTED:
+                            spinner.is_tool_calling = True
+                            spinner.tool_msg = (
+                                f"Executing Tool: {event.data['name']}..."
+                            )
+                        elif event.type == RuntimeEventType.TOOL_FINISHED:
+                            spinner.is_tool_calling = False
+                            cprint(
+                                "  \033[38;5;242m[✓] 🔧 完成调用: "
+                                f"{event.data['name']}\033[0m"
+                            )
+                            cprint("")
+                        elif event.type == RuntimeEventType.MESSAGE:
+                            spinner.is_spinning = False
+                            redraw_event.clear()
+                            content = event.data["content"].strip()
+                            if content:
+                                cprint("  \033[1m✦ OmniClaw\033[0m")
+                                md = Markdown(content, code_theme="ansi_dark")
+                                with rich_console.capture() as capture:
+                                    rich_console.print(Padding(md, (0, 0, 0, 4)))
+                                cprint(capture.get(), end="")
                                 cprint("")
-
-                except Exception as e:
-                    spinner.is_spinning = False
-                    redraw_event.clear()
-                    try:
-                        await rollback_failed_turn(
-                            app,
-                            config,
-                            existing_message_ids,
-                        )
-                    except Exception:
-                        pass
-                    cprint(f"  \033[31m[ ⚠️ 引擎异常 : {e} ]\033[0m")
+                        elif event.type == RuntimeEventType.TURN_CANCELLED:
+                            cprint("  \033[38;5;214m[ 已取消当前任务 ]\033[0m")
+                        elif event.type == RuntimeEventType.ERROR:
+                            cprint(
+                                "  \033[31m[ ⚠️ 引擎异常 : "
+                                f"{event.data['error']} ]\033[0m"
+                            )
+                except Exception as exc:
+                    cprint(
+                        "  \033[31m[ ⚠️ 会话异常 : "
+                        f"{exc} ]\033[0m"
+                    )
 
                 spinner.is_spinning = False
                 redraw_event.clear()
                 cprint()
+                worker_busy.clear()
                 task_queue.task_done()
 
         async def user_input_loop():
+            nonlocal config, agent_session
+
             custom_style = Style.from_dict({
                 'bottom-toolbar': 'bg:default fg:default noreverse',
                 'completion-menu.completion': 'bg:#2b2b2b fg:#5ac8fa',
@@ -307,8 +261,9 @@ async def async_main():
                 def __init__(self):
                     self.commands = {
                         '/clear': '清空屏幕 (保留上下文)',
+                        '/cancel': '取消当前正在执行的任务',
+                        '/new': '创建空白记忆的新线程',
                         '/exit': '保存记忆并休眠退出',
-                        '/quit': '保存记忆并休眠退出',
                         '/help': '查看所有可用快捷命令'
                     }
 
@@ -334,11 +289,11 @@ async def async_main():
 
             slash_completer = SlashCommandCompleter()
 
-            session = PromptSession(
+            prompt_session = PromptSession(
                 bottom_toolbar=get_bottom_toolbar,
                 style=custom_style,
                 erase_when_done=True,
-                reserve_space_for_menu=0,
+                reserve_space_for_menu=len(slash_completer.commands),
                 key_bindings=bindings,
                 multiline=True,
                 completer=slash_completer,
@@ -359,7 +314,7 @@ async def async_main():
 
             while True:
                 try:
-                    user_input = await session.prompt_async(
+                    user_input = await prompt_session.prompt_async(
                         prompt_message,
                         placeholder=placeholder_text,
                     )
@@ -379,9 +334,47 @@ async def async_main():
                             clear_screen()
                             print_banner(current_provider, current_model)
                             continue
+                        elif cmd == "/cancel":
+                            cancelled = await agent_session.cancel()
+                            if not cancelled:
+                                cprint("  \033[38;5;242m✦ 当前没有运行中的任务。\033[0m\n")
+                            continue
+                        elif cmd == "/new":
+                            if (
+                                worker_busy.is_set()
+                                or agent_session.is_running
+                                or not task_queue.empty()
+                            ):
+                                cprint("  \033[38;5;214m✦ 当前仍有任务执行或排队，请完成或取消后再创建新线程。\033[0m\n")
+                                continue
+
+                            old_thread_id = config["configurable"]["thread_id"]
+                            audit_logger.log_event(
+                                thread_id=old_thread_id,
+                                event="runtime_stopped",
+                                reason="new_thread",
+                            )
+                            thread_id = create_new_thread_id()
+                            config = {
+                                "configurable": {"thread_id": thread_id},
+                                "recursion_limit": 30,
+                            }
+                            agent_session = AgentSession(app, config)
+                            write_runtime_status(thread_id)
+                            audit_logger.log_event(
+                                thread_id=thread_id,
+                                event="runtime_started",
+                            )
+                            cprint(
+                                "  \033[38;5;141m✦ 已创建空白记忆的新线程。"
+                                "长期用户画像、文件和定时任务保持不变。\033[0m\n"
+                            )
+                            continue
                         elif cmd == "/help":
                             cprint("  \033[38;5;250m✦ 可用快捷命令:\033[0m")
                             cprint("    \033[38;5;75m/clear\033[0m : 清空当前屏幕显示 (不清除记忆上下文)")
+                            cprint("    \033[38;5;75m/cancel\033[0m: 取消当前正在执行的任务")
+                            cprint("    \033[38;5;75m/new  \033[0m : 创建空白对话记忆的新线程")
                             cprint("    \033[38;5;75m/exit \033[0m : 保存记忆并退出程序")
                             cprint("    \033[38;5;75m/help \033[0m : 显示此帮助信息\n")
                             continue
@@ -411,14 +404,24 @@ async def async_main():
 
         with patch_stdout():
             worker = asyncio.create_task(agent_worker())
-            heartbeat_worker = asyncio.create_task(pacemaker_loop(task_queue, check_interval=10))
+            heartbeat_worker = asyncio.create_task(pacemaker_loop(task_queue))
             await user_input_loop()
             await task_queue.join()
             worker.cancel()
             heartbeat_worker.cancel()
+            current_thread_id = config["configurable"]["thread_id"]
+            audit_logger.log_event(
+                thread_id=current_thread_id,
+                event="runtime_stopped",
+                reason="exit",
+            )
 
 def main():
-    asyncio.run(async_main())
+    try:
+        asyncio.run(async_main())
+    finally:
+        clear_runtime_status()
+        audit_logger.shutdown()
 
 if __name__ == "__main__":
     main()

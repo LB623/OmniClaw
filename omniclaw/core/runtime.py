@@ -1,0 +1,163 @@
+import asyncio
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, AsyncIterator
+
+from langchain_core.messages import HumanMessage, RemoveMessage
+
+
+class RuntimeEventType(str, Enum):
+    TURN_STARTED = "turn_started"
+    TOOL_STARTED = "tool_started"
+    TOOL_FINISHED = "tool_finished"
+    MESSAGE = "message"
+    TURN_CANCELLED = "turn_cancelled"
+    ERROR = "error"
+    TURN_FINISHED = "turn_finished"
+
+
+@dataclass(frozen=True)
+class RuntimeEvent:
+    type: RuntimeEventType
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+class AgentSession:
+    """封装 LangGraph 会话、事件协议、取消和失败回滚。"""
+
+    def __init__(self, app, config: dict):
+        self._app = app
+        self._config = config
+        self._active_task: asyncio.Task | None = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._active_task is not None and not self._active_task.done()
+
+    async def cancel(self) -> bool:
+        task = self._active_task
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
+
+    async def _existing_message_ids(self) -> set[str]:
+        try:
+            snapshot = await self._app.aget_state(self._config)
+        except Exception:
+            return set()
+        return {
+            message.id
+            for message in snapshot.values.get("messages", [])
+            if message.id
+        }
+
+    async def _rollback(self, existing_ids: set[str]) -> None:
+        try:
+            snapshot = await self._app.aget_state(self._config)
+            removals = [
+                RemoveMessage(id=message.id)
+                for message in snapshot.values.get("messages", [])
+                if message.id and message.id not in existing_ids
+            ]
+            if removals:
+                await self._app.aupdate_state(
+                    self._config,
+                    {"messages": removals},
+                )
+        except Exception:
+            return
+
+    async def _produce(
+        self,
+        user_input: str | HumanMessage,
+        queue: asyncio.Queue,
+    ) -> None:
+        existing_ids = await self._existing_message_ids()
+        shown_message_ids: set[str] = set()
+        input_message = (
+            user_input
+            if isinstance(user_input, HumanMessage)
+            else HumanMessage(content=str(user_input))
+        )
+        await queue.put(RuntimeEvent(RuntimeEventType.TURN_STARTED))
+        try:
+            async for update in self._app.astream(
+                {"messages": [input_message]},
+                config=self._config,
+                stream_mode="updates",
+            ):
+                for node_name, node_data in update.items():
+                    messages = node_data.get("messages", [])
+                    if node_name == "agent":
+                        for message in messages:
+                            tool_calls = getattr(message, "tool_calls", None)
+                            if tool_calls:
+                                for tool_call in tool_calls:
+                                    await queue.put(RuntimeEvent(
+                                        RuntimeEventType.TOOL_STARTED,
+                                        {
+                                            "name": tool_call["name"],
+                                            "arguments": tool_call["args"],
+                                        },
+                                    ))
+                                continue
+
+                            message_id = getattr(message, "id", None)
+                            content = getattr(message, "content", None)
+                            if (
+                                not content
+                                or (message_id and message_id in shown_message_ids)
+                            ):
+                                continue
+                            if message_id:
+                                shown_message_ids.add(message_id)
+                            await queue.put(RuntimeEvent(
+                                RuntimeEventType.MESSAGE,
+                                {"content": str(content)},
+                            ))
+                    elif node_name == "tools":
+                        for message in messages:
+                            name = getattr(message, "name", None)
+                            if name:
+                                await queue.put(RuntimeEvent(
+                                    RuntimeEventType.TOOL_FINISHED,
+                                    {"name": name},
+                                ))
+        except asyncio.CancelledError:
+            await self._rollback(existing_ids)
+            await queue.put(RuntimeEvent(RuntimeEventType.TURN_CANCELLED))
+        except Exception as exc:
+            await self._rollback(existing_ids)
+            await queue.put(RuntimeEvent(
+                RuntimeEventType.ERROR,
+                {"error": str(exc)},
+            ))
+        finally:
+            await queue.put(RuntimeEvent(RuntimeEventType.TURN_FINISHED))
+            await queue.put(None)
+
+    async def stream(
+        self,
+        user_input: str | HumanMessage,
+    ) -> AsyncIterator[RuntimeEvent]:
+        if self.is_running:
+            raise RuntimeError("当前会话已有任务正在执行。")
+
+        queue: asyncio.Queue = asyncio.Queue()
+        producer = asyncio.create_task(self._produce(user_input, queue))
+        # 先让 producer 至少执行到首个 await，避免启动前取消导致来不及发送结束哨兵。
+        await asyncio.sleep(0)
+        self._active_task = producer
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield event
+        finally:
+            if not producer.done():
+                producer.cancel()
+                await asyncio.gather(producer, return_exceptions=True)
+            if self._active_task is producer:
+                self._active_task = None

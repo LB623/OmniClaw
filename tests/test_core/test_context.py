@@ -8,7 +8,11 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
-from omniclaw.core.context import trim_context_messages, AgentState
+from omniclaw.core.context import (
+    AgentState,
+    trim_context_messages,
+    trim_context_to_token_budget,
+)
 
 
 def _make_human(text="hello"):
@@ -128,3 +132,29 @@ class TestAgentState:
         }
         assert len(state["messages"]) == 1
         assert state["summary"] == "previous summary"
+
+
+def test_token_budget_preserves_complete_recent_turns(monkeypatch):
+    import omniclaw.core.context as context
+
+    monkeypatch.setattr(context, "estimate_message_tokens", lambda message: 10)
+    messages = []
+    for index in range(4):
+        messages.extend([
+            HumanMessage(content=f"question {index}"),
+            AIMessage(content=f"answer {index}"),
+        ])
+
+    final, discarded = trim_context_to_token_budget(
+        messages,
+        max_tokens=45,
+        keep_recent_turns=1,
+    )
+
+    assert [message.content for message in final] == [
+        "question 2",
+        "answer 2",
+        "question 3",
+        "answer 3",
+    ]
+    assert len(discarded) == 4

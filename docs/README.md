@@ -18,6 +18,7 @@
 - [单 Agent 架构改造计划](plans/single-agent-refactor-plan.md)
 - [Bocha Web Search 接入计划](plans/web-search-bocha-plan.md)
 - [危险命令安全加固计划](plans/dangerous-command-safety-plan.md)
+- [真人审批功能实施计划](plans/human-approval-plan.md)
 
 ## 方案评审
 
@@ -26,6 +27,8 @@
 ## 实施报告
 
 - [危险命令安全加固实施结果](reports/dangerous-command-safety-implementation-result.md)
+- [P0 运行时加固实施报告](reports/p0-runtime-hardening-20260612.md)：SQLite 动态调度、Provider、计算器、日志和文件写入加固。
+- [P1 运行时架构改造实施报告](reports/p1-runtime-architecture-20260612.md)：执行后端、Skill 清单、异步取消、Token Budget 和 Artifact。
 
 ## 故障复盘
 

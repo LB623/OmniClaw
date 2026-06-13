@@ -13,6 +13,12 @@ from rich import box
 from rich.layout import Layout
 from rich.live import Live
 
+from omniclaw.core.thread_store import (
+    DEFAULT_THREAD_ID,
+    load_current_thread_id,
+)
+from omniclaw.core.runtime_status import is_runtime_online
+
 omni_theme = Theme({
     "info": "dim cyan",
     "warning": "color(141)",
@@ -26,8 +32,7 @@ omni_theme = Theme({
 
 console = Console(theme=omni_theme)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-thread_id = os.getenv("OMNICLAW_THREAD_ID", "local_geek_master_v4_single_agent")
-LOG_FILE = os.path.join(PROJECT_ROOT, "logs", f"{thread_id}.jsonl")
+default_thread_id = os.getenv("OMNICLAW_THREAD_ID", DEFAULT_THREAD_ID)
 
 class DashboardState:
     def __init__(self):
@@ -35,10 +40,51 @@ class DashboardState:
         self.active_tool = "等待指令..."
         self.active_tool_args = "{}"
         self.latest_result = "暂无结果"
-        self.system_status = "休眠中 (Listening)"
+        self.system_status = "等待主程序状态..."
         self.last_update_ts = ""
+        self.runtime_online = False
 
 state = DashboardState()
+
+
+def _log_file_for_thread(current_thread_id: str) -> str:
+    return os.path.join(
+        PROJECT_ROOT,
+        "logs",
+        f"{current_thread_id}.jsonl",
+    )
+
+
+def _reset_dashboard_state() -> None:
+    global state
+    state = DashboardState()
+
+
+def _sync_runtime_status(current_thread_id: str) -> None:
+    if is_runtime_online(current_thread_id):
+        if not state.runtime_online:
+            state.runtime_online = True
+            state.active_tool = "等待指令..."
+            state.active_tool_args = "{}"
+            state.system_status = "在线，等待指令"
+            state.latest_result = "主程序运行中"
+        return
+    if state.runtime_online:
+        state.events.append(
+            "[warning]● 未检测到 OmniClaw 主进程[/warning]"
+        )
+    state.runtime_online = False
+    state.active_tool = "未运行"
+    state.active_tool_args = "{}"
+    state.system_status = "主程序已退出"
+    state.latest_result = "日志监听仍在运行，等待 OmniClaw 再次启动"
+
+
+def _visible_events(terminal_height: int | None = None):
+    height = terminal_height or console.size.height
+    max_visible = max(1, height - 7)
+    return list(state.events)[-max_visible:]
+
 
 def make_layout() -> Layout:
     layout = Layout(name="root")
@@ -65,12 +111,10 @@ def generate_header() -> Panel:
 
 def generate_left_panel() -> Panel:
     content = Text()
-    for ev in state.events:
+    for ev in _visible_events():
         # 使用 Text.from_markup 解析字符串里的富文本标签
         content.append(Text.from_markup(ev + "\n"))
-    
-    # 填补充足的换行，让内容始终沉在底部
-    # Rich 会自动处理超出截断
+
     return Panel(
         Align.left(content, vertical="bottom"),
         title="[bold white]✦ Event Stream (事件流)[/bold white]",
@@ -112,29 +156,37 @@ def update_layout(layout: Layout):
     layout["top_right"].update(generate_top_right())
     layout["bottom_right"].update(generate_bottom_right())
 
-def tail_f(filepath):
+def tail_f(filepath, should_stop=None):
+    should_stop = should_stop or (lambda: False)
     if not os.path.exists(filepath):
         state.events.append("[warning]⏳ 等待日志文件生成...[/warning]")
         while not os.path.exists(filepath):
+            if should_stop():
+                return
             time.sleep(0.5)
             yield None
+    if should_stop():
+        return
 
-    # 初次加载：从文件末尾倒读最多 50KB，避免全量加载大文件
+    # 使用同一个文件游标完成历史回放和实时跟随，避免回放期间新增的日志被跳过。
     with open(filepath, 'rb') as f:
         f.seek(0, 2)
-        file_size = f.tell()
-        read_start = max(0, file_size - 50000)
+        initial_end = f.tell()
+        read_start = max(0, initial_end - 50000)
         f.seek(read_start)
-        raw = f.read().decode('utf-8', errors='replace')
-    for line in raw.splitlines()[-50:]:
-        yield line
+        raw = f.read(initial_end - read_start).decode('utf-8', errors='replace')
+        for line in raw.splitlines()[-50:]:
+            if should_stop():
+                return
+            yield line
 
-    state.events.append("[dim cyan]✦ 监控网络已连接，开始实时监听...[/dim cyan]")
+        state.events.append("[dim cyan]✦ 日志监听已连接，等待主程序事件...[/dim cyan]")
+        f.seek(initial_end)
 
-    # Follow 模式：500ms 轮询，避免 10Hz 忙等待
-    with open(filepath, 'r', encoding='utf-8') as f:
-        f.seek(0, 2)
+        # Follow 模式：500ms 轮询，避免 10Hz 忙等待
         while True:
+            if should_stop():
+                return
             where = f.tell()
             line = f.readline()
             if not line:
@@ -142,7 +194,7 @@ def tail_f(filepath):
                 f.seek(where)
                 yield None
             else:
-                yield line
+                yield line.decode('utf-8', errors='replace')
 
 def process_event(line: str):
     try:
@@ -163,6 +215,8 @@ def process_event(line: str):
             count = data.get("message_count", 0)
             msg = f"{prefix}[dim cyan]🧠 神经元唤醒：发送了 {count} 条上下文记忆...[/dim cyan]"
             state.events.append(msg)
+            state.active_tool = "模型思考中..."
+            state.active_tool_args = "{}"
             state.system_status = "思考中 (Thinking)"
 
         elif event == "tool_call":
@@ -198,8 +252,30 @@ def process_event(line: str):
         elif event == "ai_message":
             msg = f"{prefix}[bold bright_magenta]💬 OmniClaw:[/bold bright_magenta] 完成思考并回复了消息"
             state.events.append(msg)
+            state.active_tool = "等待指令..."
+            state.active_tool_args = "{}"
             state.system_status = "休眠中 (Listening)"
             state.latest_result = "AI 已回复，等待你的新指令"
+
+        elif event == "runtime_started":
+            state.runtime_online = True
+            state.events.append(
+                f"{prefix}[bold green]● OmniClaw 主程序已启动[/bold green]"
+            )
+            state.active_tool = "等待指令..."
+            state.active_tool_args = "{}"
+            state.system_status = "在线，等待指令"
+            state.latest_result = "主程序运行中"
+
+        elif event == "runtime_stopped":
+            state.runtime_online = False
+            state.events.append(
+                f"{prefix}[warning]● OmniClaw 主程序已退出[/warning]"
+            )
+            state.active_tool = "未运行"
+            state.active_tool_args = "{}"
+            state.system_status = "主程序已退出"
+            state.latest_result = "日志监听仍在运行，等待 OmniClaw 再次启动"
 
     except Exception:
         pass
@@ -208,12 +284,27 @@ def main():
     try:
         console.clear()
         layout = make_layout()
-        
+
         # 使用 alternate screen 保证退出后恢复原终端状态
         with Live(layout, refresh_per_second=10, screen=True):
-            for line in tail_f(LOG_FILE):
-                if line:
-                    process_event(line)
+            current_thread_id = load_current_thread_id(default_thread_id)
+            while True:
+                log_file = _log_file_for_thread(current_thread_id)
+
+                def thread_changed():
+                    return (
+                        load_current_thread_id(default_thread_id)
+                        != current_thread_id
+                    )
+
+                for line in tail_f(log_file, should_stop=thread_changed):
+                    if line:
+                        process_event(line)
+                    _sync_runtime_status(current_thread_id)
+                    update_layout(layout)
+
+                current_thread_id = load_current_thread_id(default_thread_id)
+                _reset_dashboard_state()
                 update_layout(layout)
                 
     except KeyboardInterrupt:

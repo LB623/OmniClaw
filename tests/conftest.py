@@ -40,11 +40,12 @@ def mock_env_provider():
 
 
 @pytest.fixture
-def temp_tasks_file():
-    """Create a temporary tasks.json for heartbeat/task tests."""
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-        f.write("[]")
-        path = f.name
-    yield path
-    if os.path.exists(path):
-        os.unlink(path)
+def temp_task_store(tmp_path, monkeypatch):
+    """Isolate the SQLite task store and legacy migration source."""
+    import omniclaw.core.task_store as task_store
+
+    db_path = tmp_path / "tasks.sqlite3"
+    legacy_path = tmp_path / "tasks.json"
+    monkeypatch.setattr(task_store, "TASKS_DB_PATH", str(db_path))
+    monkeypatch.setattr(task_store, "TASKS_FILE", str(legacy_path))
+    return db_path

@@ -107,3 +107,289 @@ Agent 工厂函数接受 `tools` 参数不代表自定义工具已经生效。�
 - Pattern-Key: verify-custom-tools-reach-model-binding
 
 ---
+
+## [LRN-20260611-001] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: docs
+
+### 内容
+README 中的 Provider 支持范围不能直接照抄配置向导选项。配置 UI、启动前密钥校验、Provider 工厂分支和依赖声明可能不同步，导致文档声称支持某个服务，但全新安装后无法启动或缺少 SDK。
+
+### 建议修复
+发布文档前逐项对照 `entry/cli.py`、`omniclaw/core/provider.py` 和 `requirements.txt`。只有端到端路径完整的 Provider 才列为直接支持；其他 OpenAI 兼容服务应明确使用 `other + OPENAI_API_BASE`，缺失的 SDK 应标记为可选依赖。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: verify-readme-provider-support-end-to-end
+
+---
+
+## [LRN-20260611-002] correction
+
+**Priority**: high
+**Status**: resolved
+**Area**: docs
+
+### 内容
+开源项目 README 只追求简洁和安装完整性，会把真正有辨识度的工程能力压缩成普通功能列表。对于 Agent 框架，上下文管理、安全边界、扩展机制和持续运行能力应在首页前半部分作为核心亮点展开，并配合真实参数、流程图和演示截图。
+
+### 建议修复
+README 首页采用“定位与徽章 -> 真实演示 -> 核心亮点 -> 快速开始”的顺序。亮点内容必须来自当前源码，并明确展示关键机制和限制，而不是只增加装饰性图标或营销措辞。
+
+### 元数据
+- Source: user_feedback
+- Pattern-Key: foreground-project-differentiators-in-readme
+
+---
+
+## [LRN-20260612-001] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: infra
+
+### 内容
+基于 `asyncio.Event` 的最近任务动态调度存在丢失唤醒窗口：如果调度器先查询最近任务、随后清除 Event，再进入等待，那么任务恰好在查询后、清除前发生变更时，唤醒信号会被清掉，调度器可能继续等待旧截止时间。
+
+### 建议修复
+每轮必须先清除 Event，再在 SQLite 事务中领取到期任务并查询最近截止时间，最后等待 Event 或截止时间。这样查询期间发生的任务变更会重新设置 Event；查询后、等待前发生的变更也会让等待立即返回。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: clear-event-before-deadline-query
+
+---
+
+## [LRN-20260612-002] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: config
+
+### 内容
+多个 OpenAI-compatible Provider 共用 `OPENAI_API_BASE` 会产生跨 Provider 配置污染。例如当前环境配置为 DeepSeek 时，程序内临时创建 MiniMax Provider 也可能错误连接到 DeepSeek URL，仅补充默认 URL 映射无法解决该问题。
+
+### 建议修复
+命名 Provider 使用独立 Base URL 环境变量，并将 Provider 类型、Key 变量和默认 URL 集中到统一注册表。旧 `OPENAI_API_BASE` 只在 `DEFAULT_PROVIDER` 与当前命名 Provider 一致时作为兼容回退。
+
+### 元数据
+- Source: task_review
+- See Also: LRN-20260611-001
+- Pattern-Key: isolate-openai-compatible-provider-base-urls
+
+---
+
+## [LRN-20260612-003] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: infra
+
+### 内容
+异步会话若在 `asyncio.create_task()` 后立即暴露取消句柄，其他协程可能在 producer 执行第一行前
+调用 `cancel()`。此时 producer 的 `try/finally` 尚未进入，无法发送结束哨兵，消费事件的协程会
+永久等待。
+
+### 建议修复
+创建 producer 后先让事件循环调度一次，确认 producer 已进入运行态，再将任务标记为可取消。
+同时用测试覆盖“启动后立即取消”，验证 cancelled 和 finished 事件都能结束消费者。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: async-producer-cancel-before-start
+
+---
+
+## [LRN-20260613-001] best_practice
+
+**Priority**: medium
+**Status**: resolved
+**Area**: tools
+
+### 内容
+OmniClaw 的 `skill.json` 当前只允许 `shell.read_only`，不适合实现会创建或更新文件的
+动态 Skill。强行把写操作塞进入口脚本会与现有权限模型冲突，也无法通过清单校验。
+
+### 建议修复
+需要写文件的 Skill 应保持为不带 `skill.json` 的说明型 Skill，在说明中要求 Agent 调用
+`write_office_file` 等内置工具。只有确定性的只读命令才使用结构化 `skill.json`。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: use-help-only-skill-for-file-writing
+
+---
+
+## [LRN-20260613-002] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: tools
+
+### 内容
+启用 Clash 等 Fake-IP DNS 的环境会把公网域名解析到 `198.18.0.0/15`。如果 SSRF 防护把
+所有非 global 地址一律拒绝，合法 HTTPS 获取也会失败；如果直接放开整个网段，又会允许用户
+绕过域名校验访问保留地址。
+
+### 建议修复
+仅当输入是带点的域名、且 DNS 解析结果位于 `198.18.0.0/15` 时兼容 Fake-IP。用户直接
+输入该网段 IP 时仍然拒绝，并保留 HTTPS 证书主机名校验、重定向复检和禁用代理配置。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: ssrf-guard-clash-fake-ip
+
+---
+
+## [LRN-20260613-003] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: infra
+
+### 内容
+工具预算耗尽后只移除部分工具会让模型转向无关工具继续执行；部分 OpenAI-compatible
+模型在随后切换到无工具调用时，还可能把 DSML 等内部工具协议作为普通正文输出。
+
+### 建议修复
+关键工具预算耗尽后应完全切换到无工具模型并强制生成最终答复。输出层同时检测内部工具
+协议标记，首次发现时用纯文本约束重试，连续泄漏时返回安全错误，禁止协议文本到达用户界面。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: force-final-answer-and-block-tool-protocol-leak
+
+---
+
+## [LRN-20260613-004] correction
+
+**Priority**: critical
+**Status**: resolved
+**Area**: infra
+
+### 内容
+仅解绑工具并提示模型不要输出 DSML 不能可靠阻止协议泄漏。只要最终请求仍包含历史
+`AIMessage.tool_calls` 和 `ToolMessage`，部分 OpenAI-compatible 模型就会继续模仿工具协议；
+把二次泄漏直接替换成错误文本还会丢弃已经成功获取的资料，造成正常新闻查询回归。
+
+### 建议修复
+工具预算耗尽后，将当前轮工具结果压平成普通文本证据，只保留系统消息、用户问题和成功结果，
+彻底移除工具调用协议消息后再生成最终答复。并行工具调用必须在 ToolNode 执行前按预算裁剪，
+不能只在下一轮模型调用前计数。
+
+### 元数据
+- Source: user_feedback
+- See Also: LRN-20260613-003
+- Pattern-Key: flatten-tool-history-before-forced-final-answer
+
+---
+
+## [LRN-20260613-003] best_practice
+
+**Priority**: medium
+**Status**: resolved
+**Area**: infra
+
+### 内容
+`prompt_toolkit.PromptSession` 的 `reserve_space_for_menu` 若显式设为 `0`，补全菜单只会在
+输入框下方仍有可用终端行时显示。多轮对话把输入框推到终端底部后，补全器仍会返回结果，
+但菜单会因没有布局空间而不可见。
+
+### 建议修复
+根据实际补全项数量设置 `reserve_space_for_menu`，确保 prompt_toolkit 在重绘输入框时为菜单
+预留足够高度。动态命令列表应直接使用列表长度，避免命令增减后高度配置失配。
+
+### 元数据
+- Source: user_feedback
+- See Also: LRN-20260609-004
+- Pattern-Key: prompt-toolkit-reserve-completion-menu-space
+
+---
+
+## [LRN-20260613-005] task_review
+
+**Priority**: medium
+**Status**: resolved
+**Area**: infra
+
+### 内容
+终端监控器即使持续读取了新日志，过高的事件缓冲区也可能被 Rich 从尾部裁掉，表现为标题时间
+持续更新但事件流停留在旧记录。此外，历史回放结束后重新打开文件并跳到最新末尾，会漏掉回放
+期间新追加的日志。
+
+### 建议修复
+渲染时根据终端高度只选取最新事件，而不是依赖组件自动裁剪。历史回放和实时跟随应复用同一个
+文件游标，并从回放开始时记录的末尾位置继续读取；任务结束后同步清理已完成工具的展示状态。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: terminal-monitor-visible-tail-and-continuous-cursor
+
+---
+
+## [LRN-20260613-006] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: infra
+
+### 内容
+LangGraph 的新对话不需要删除或清洗整个 checkpoint 数据库。切换到从未使用过的唯一
+`thread_id`，即可获得空的 `messages` 和 `summary`，同时保留旧线程以便审计或恢复。
+用户画像、文件和定时任务属于线程外共享状态，不应随新对话一起清除。
+
+### 建议修复
+将当前 `thread_id` 作为独立指针原子持久化。创建新线程前必须确认没有正在执行或排队的任务，
+避免旧输入被新会话消费；切换后重新创建绑定新配置的运行时会话。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: isolate-new-conversation-with-checkpoint-thread-id
+
+---
+
+## [LRN-20260613-007] best_practice
+
+**Priority**: medium
+**Status**: resolved
+**Area**: infra
+
+### 内容
+监控器若只在启动时读取当前 `thread_id`，主程序运行中创建新线程后仍会持续跟随旧日志。
+线程指针虽然已经持久化，但长时间运行的消费者不会自动感知变化。
+
+### 建议修复
+日志跟随循环应定期检查线程指针。检测到变化后立即结束旧文件跟随，重建界面状态并打开新线程
+日志；旧日志文件继续保留，不应通过清空或删除文件来实现界面切换。
+
+### 元数据
+- Source: task_review
+- See Also: LRN-20260613-005, LRN-20260613-006
+- Pattern-Key: monitor-runtime-thread-pointer-changes
+
+---
+
+## [LRN-20260613-008] best_practice
+
+**Priority**: high
+**Status**: resolved
+**Area**: infra
+
+### 内容
+日志文件存在且可持续跟随，只能证明 Monitor 自身工作正常，不能证明写日志的主程序仍在线。
+如果界面把“日志连接”直接等同于“运行时在线”，主程序退出后会长期展示错误状态。
+
+### 建议修复
+主程序应在启动和正常退出时写入显式生命周期事件，并原子维护包含 PID 与线程 ID 的运行状态文件。
+Monitor 分别维护日志监听状态和运行时状态，通过 PID 存活性覆盖强制退出及旧日志场景。退出事件
+必须在日志队列关闭前写入并刷盘；Monitor 离线时保留历史记录，但将工具和系统状态重置为
+“主程序已退出”。
+
+### 元数据
+- Source: user_feedback
+- See Also: LRN-20260613-005, LRN-20260613-007
+- Pattern-Key: separate-log-tail-health-from-runtime-liveness
+
+---

@@ -1,170 +1,119 @@
-"""
-Tests for heartbeat pacemaker — scheduled task triggering and rescheduling.
-"""
-import os
-import json
+"""Tests for the event-driven scheduled task dispatcher."""
+
 import asyncio
 from datetime import datetime, timedelta
-from unittest.mock import patch, AsyncMock
 
-import pytest
 from omniclaw.core.heartbeat import pacemaker_loop
+from omniclaw.core.task_store import create_task, read_tasks, update_task
 
 
-def _make_tasks_file(path, tasks):
-    with open(path, "w") as f:
-        json.dump(tasks, f)
+def _task(task_id: str, target: datetime, *, repeat=None, repeat_count=None) -> dict:
+    return {
+        "id": task_id,
+        "target_time": target.strftime("%Y-%m-%d %H:%M:%S"),
+        "description": f"task {task_id}",
+        "repeat": repeat,
+        "repeat_count": repeat_count,
+    }
 
 
-@patch("omniclaw.core.heartbeat.asyncio.sleep", new_callable=AsyncMock)
 class TestPacemakerLoop:
-    def test_no_tasks_file_no_error(self, mock_sleep, temp_workspace):
-        """Should not crash when no tasks file exists."""
-        import omniclaw.core.heartbeat as hb
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-
-        nonexistent = os.path.join(temp_workspace, "nonexistent.json")
-        task_store.TASKS_FILE = nonexistent
-        hb.TASKS_FILE = nonexistent
-        builtins.TASKS_FILE = nonexistent
-
-        mock_sleep.side_effect = [None, KeyboardInterrupt()]
+    def test_due_task_is_triggered_and_removed(self, temp_task_store):
+        create_task(_task("due1", datetime.now() - timedelta(seconds=1)))
 
         async def run():
             queue = asyncio.Queue()
+            worker = asyncio.create_task(pacemaker_loop(queue))
             try:
-                await pacemaker_loop(queue, check_interval=0.01)
-            except KeyboardInterrupt:
-                pass
-            assert queue.empty()
+                triggered = await asyncio.wait_for(queue.get(), timeout=1)
+                assert triggered.content == "task due1"
+                assert triggered.additional_kwargs["omniclaw_event"] == "scheduled_task"
+                assert triggered.additional_kwargs["task_id"] == "due1"
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        asyncio.run(run())
+        assert read_tasks() == []
+
+    def test_repeat_task_is_rescheduled_transactionally(self, temp_task_store):
+        original = datetime.now() - timedelta(hours=2)
+        create_task(
+            _task(
+                "repeat1",
+                original,
+                repeat="daily",
+                repeat_count=5,
+            )
+        )
+
+        async def run():
+            queue = asyncio.Queue()
+            worker = asyncio.create_task(pacemaker_loop(queue))
+            try:
+                await asyncio.wait_for(queue.get(), timeout=1)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        asyncio.run(run())
+        tasks = read_tasks()
+        assert len(tasks) == 1
+        assert tasks[0]["repeat_count"] == 4
+        assert datetime.strptime(
+            tasks[0]["target_time"],
+            "%Y-%m-%d %H:%M:%S",
+        ) > datetime.now()
+
+    def test_new_task_wakes_scheduler_waiting_without_deadline(self, temp_task_store):
+        async def run():
+            queue = asyncio.Queue()
+            worker = asyncio.create_task(pacemaker_loop(queue))
+            try:
+                await asyncio.sleep(0.05)
+                create_task(_task("wake1", datetime.now() - timedelta(seconds=1)))
+                triggered = await asyncio.wait_for(queue.get(), timeout=1)
+                assert triggered.additional_kwargs["task_id"] == "wake1"
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
         asyncio.run(run())
 
-    def test_future_task_not_triggered(self, mock_sleep, temp_tasks_file):
-        """Tasks set in the far future should not be triggered."""
-        import omniclaw.core.heartbeat as hb
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-
-        task_store.TASKS_FILE = temp_tasks_file
-        hb.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        future = datetime.now() + timedelta(days=365)
-        _make_tasks_file(temp_tasks_file, [{
-            "id": "future1",
-            "target_time": future.strftime("%Y-%m-%d %H:%M:%S"),
-            "description": "far future task"
-        }])
-
-        mock_sleep.side_effect = [None, KeyboardInterrupt()]
+    def test_earlier_update_interrupts_existing_deadline(self, temp_task_store):
+        create_task(_task("move1", datetime.now() + timedelta(days=1)))
 
         async def run():
             queue = asyncio.Queue()
+            worker = asyncio.create_task(pacemaker_loop(queue))
             try:
-                await pacemaker_loop(queue, check_interval=0.01)
-            except KeyboardInterrupt:
-                pass
-            assert queue.empty()
+                await asyncio.sleep(0.05)
+                new_time = (datetime.now() - timedelta(seconds=1)).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+                assert update_task("move1", target_time=new_time)
+                triggered = await asyncio.wait_for(queue.get(), timeout=1)
+                assert triggered.additional_kwargs["task_id"] == "move1"
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
         asyncio.run(run())
 
-    def test_due_task_is_triggered(self, mock_sleep, temp_tasks_file):
-        """Past-due tasks should be triggered and queued."""
-        import omniclaw.core.heartbeat as hb
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-
-        task_store.TASKS_FILE = temp_tasks_file
-        hb.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        past = datetime.now() - timedelta(hours=1)
-        _make_tasks_file(temp_tasks_file, [{
-            "id": "due1",
-            "target_time": past.strftime("%Y-%m-%d %H:%M:%S"),
-            "description": "overdue task",
-            "repeat": None,
-            "repeat_count": None
-        }])
-
-        mock_sleep.side_effect = [None, KeyboardInterrupt()]
+    def test_future_task_uses_deadline_and_does_not_trigger_early(self, temp_task_store):
+        create_task(_task("future1", datetime.now() + timedelta(days=1)))
 
         async def run():
             queue = asyncio.Queue()
+            worker = asyncio.create_task(pacemaker_loop(queue))
             try:
-                await pacemaker_loop(queue, check_interval=0.01)
-            except KeyboardInterrupt:
-                pass
-            triggered = queue.get_nowait()
-            assert triggered.content == "overdue task"
-            assert triggered.additional_kwargs["omniclaw_event"] == "scheduled_task"
-            assert triggered.additional_kwargs["task_id"] == "due1"
-            # After triggering, non-repeating task should be removed
-            with open(temp_tasks_file) as f:
-                remaining = json.loads(f.read())
-            assert len(remaining) == 0
-
-        asyncio.run(run())
-
-    def test_repeat_task_is_rescheduled(self, mock_sleep, temp_tasks_file):
-        """Daily repeat tasks should be rescheduled after triggering."""
-        import omniclaw.core.heartbeat as hb
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-
-        task_store.TASKS_FILE = temp_tasks_file
-        hb.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        past = datetime.now() - timedelta(hours=2)
-        _make_tasks_file(temp_tasks_file, [{
-            "id": "repeat1",
-            "target_time": past.strftime("%Y-%m-%d %H:%M:%S"),
-            "description": "daily reminder",
-            "repeat": "daily",
-            "repeat_count": 5
-        }])
-
-        mock_sleep.side_effect = [None, KeyboardInterrupt()]
-
-        async def run():
-            queue = asyncio.Queue()
-            try:
-                await pacemaker_loop(queue, check_interval=0.01)
-            except KeyboardInterrupt:
-                pass
-
-            with open(temp_tasks_file) as f:
-                tasks = json.loads(f.read())
-            assert len(tasks) == 1
-            assert tasks[0]["repeat_count"] == 4
-            new_time = datetime.strptime(tasks[0]["target_time"], "%Y-%m-%d %H:%M:%S")
-            assert new_time > past
-
-        asyncio.run(run())
-
-    def test_empty_tasks_file_safe(self, mock_sleep, temp_tasks_file):
-        """Empty task list should not cause errors."""
-        import omniclaw.core.heartbeat as hb
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-
-        task_store.TASKS_FILE = temp_tasks_file
-        hb.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        _make_tasks_file(temp_tasks_file, [])
-
-        mock_sleep.side_effect = [None, KeyboardInterrupt()]
-
-        async def run():
-            queue = asyncio.Queue()
-            try:
-                await pacemaker_loop(queue, check_interval=0.01)
-            except KeyboardInterrupt:
-                pass
-            assert queue.empty()
+                try:
+                    await asyncio.wait_for(queue.get(), timeout=0.1)
+                    assert False, "future task triggered too early"
+                except TimeoutError:
+                    pass
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
         asyncio.run(run())

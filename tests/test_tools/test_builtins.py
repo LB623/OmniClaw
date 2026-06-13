@@ -2,8 +2,6 @@
 Tests for built-in tools: calculator, time, profile, task scheduling.
 """
 import os
-import json
-import tempfile
 from unittest.mock import patch
 
 import pytest
@@ -58,6 +56,27 @@ class TestCalculator:
         result = calculator.invoke({"expression": "__import__('os').getcwd()"})
         assert "计算出错" in result
 
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "().__class__.__base__.__subclasses__()",
+            "[1, 2, 3]",
+            "abs(-1)",
+            "x + 1",
+        ],
+    )
+    def test_rejects_non_arithmetic_python_syntax(self, expression):
+        result = calculator.invoke({"expression": expression})
+        assert result.startswith("[ERROR|validation]")
+
+    def test_rejects_excessive_exponent(self):
+        result = calculator.invoke({"expression": "10 ** 1000000"})
+        assert "指数超过安全限制" in result
+
+    def test_supports_floor_division_modulo_and_unary(self):
+        result = calculator.invoke({"expression": "-(17 // 5) + 17 % 5"})
+        assert "计算结果是: -1" in result
+
 
 class TestSaveUserProfile:
     @patch("omniclaw.core.tools.builtins.MEMORY_DIR")
@@ -90,16 +109,11 @@ class TestScheduleTask:
         })
         assert "失败" in result or "格式错误" in result
 
-    def test_schedules_future_task(self, temp_tasks_file):
-        import omniclaw.core.tools.builtins as builtins
+    def test_schedules_future_task(self, temp_task_store):
         from datetime import datetime, timedelta
 
         future = datetime.now() + timedelta(days=1)
         future_str = future.strftime("%Y-%m-%d %H:%M:%S")
-
-        import omniclaw.core.task_store as task_store
-        task_store.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
 
         result = schedule_task.invoke({
             "target_time": future_str,
@@ -107,33 +121,38 @@ class TestScheduleTask:
         })
         assert "成功" in result
 
-        with open(temp_tasks_file) as f:
-            tasks = json.loads(f.read())
+        from omniclaw.core.task_store import read_tasks
+        tasks = read_tasks()
         assert len(tasks) == 1
         assert tasks[0]["description"] == "test reminder"
 
+    def test_rejects_invalid_repeat(self, temp_task_store):
+        from datetime import datetime, timedelta
+
+        result = schedule_task.invoke({
+            "target_time": (datetime.now() + timedelta(days=1)).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ),
+            "description": "bad repeat",
+            "repeat": "sometimes",
+        })
+        assert "repeat 必须" in result
+
 
 class TestListScheduledTasks:
-    def test_returns_empty_when_no_tasks(self, temp_tasks_file):
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-        task_store.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
+    def test_returns_empty_when_no_tasks(self, temp_task_store):
         result = list_scheduled_tasks.invoke({})
         assert "没有" in result or "为空" in result
 
-    def test_lists_tasks(self, temp_tasks_file):
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-        task_store.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        with open(temp_tasks_file, "w") as f:
-            json.dump([{
-                "id": "test1",
-                "target_time": "2099-01-01 00:00:00",
-                "description": "hello"
-            }], f)
+    def test_lists_tasks(self, temp_task_store):
+        from omniclaw.core.task_store import create_task
+        create_task({
+            "id": "test1",
+            "target_time": "2099-01-01 00:00:00",
+            "description": "hello",
+            "repeat": None,
+            "repeat_count": None,
+        })
 
         result = list_scheduled_tasks.invoke({})
         assert "test1" in result
@@ -141,49 +160,36 @@ class TestListScheduledTasks:
 
 
 class TestDeleteScheduledTask:
-    def test_delete_existing_task(self, temp_tasks_file):
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-        task_store.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        with open(temp_tasks_file, "w") as f:
-            json.dump([{
-                "id": "abc123",
-                "target_time": "2099-01-01 00:00:00",
-                "description": "to delete"
-            }], f)
+    def test_delete_existing_task(self, temp_task_store):
+        from omniclaw.core.task_store import create_task, read_tasks
+        create_task({
+            "id": "abc123",
+            "target_time": "2099-01-01 00:00:00",
+            "description": "to delete",
+            "repeat": None,
+            "repeat_count": None,
+        })
 
         result = delete_scheduled_task.invoke({"task_id": "abc123"})
         assert "成功" in result
 
-        with open(temp_tasks_file) as f:
-            tasks = json.loads(f.read())
-        assert len(tasks) == 0
+        assert read_tasks() == []
 
-    def test_delete_nonexistent_returns_error(self, temp_tasks_file):
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-        task_store.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
+    def test_delete_nonexistent_returns_error(self, temp_task_store):
         result = delete_scheduled_task.invoke({"task_id": "nonexistent"})
         assert "失败" in result
 
 
 class TestModifyScheduledTask:
-    def test_modify_description(self, temp_tasks_file):
-        import omniclaw.core.tools.builtins as builtins
-        import omniclaw.core.task_store as task_store
-        task_store.TASKS_FILE = temp_tasks_file
-        builtins.TASKS_FILE = temp_tasks_file
-
-        with open(temp_tasks_file, "w") as f:
-            json.dump([{
-                "id": "mod1",
-                "target_time": "2099-01-01 00:00:00",
-                "description": "old desc"
-            }], f)
+    def test_modify_description(self, temp_task_store):
+        from omniclaw.core.task_store import create_task, read_tasks
+        create_task({
+            "id": "mod1",
+            "target_time": "2099-01-01 00:00:00",
+            "description": "old desc",
+            "repeat": None,
+            "repeat_count": None,
+        })
 
         result = modify_scheduled_task.invoke({
             "task_id": "mod1",
@@ -191,8 +197,7 @@ class TestModifyScheduledTask:
         })
         assert "成功" in result
 
-        with open(temp_tasks_file) as f:
-            tasks = json.loads(f.read())
+        tasks = read_tasks()
         assert tasks[0]["description"] == "new desc"
 
 

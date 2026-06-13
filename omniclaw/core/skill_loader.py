@@ -1,5 +1,7 @@
+import json
 import os
 import re
+import shlex
 import time
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
@@ -16,7 +18,23 @@ class DynamicSkillInput(BaseModel):
     )
     command: Optional[str] = Field(
         default="",
-        description="仅在 mode='run' 时需要。你要执行的完整命令，保留 {baseDir} 占位符。"
+        description="仅兼容旧版 Skill；默认禁止执行自由命令。"
+    )
+
+
+class LegacySkillHelpInput(BaseModel):
+    mode: str = Field(
+        description="该旧版 Skill 默认只支持 'help'；请迁移 skill.json 后再运行。"
+    )
+
+
+class ManifestSkillInput(BaseModel):
+    mode: str = Field(
+        description="必须是 'help' 或 'run'。首次使用建议先读取 help。"
+    )
+    arguments: Dict[str, str] = Field(
+        default_factory=dict,
+        description="skill.json parameters 中声明的结构化参数。",
     )
 
 
@@ -62,12 +80,14 @@ class LazySkillLoader:
 
             try:
                 metadata = self._extract_metadata(md_path)
+                manifest = self._load_manifest(folder_path)
 
                 if metadata:
                     skills.append({
                         "folder": item,
                         "md_path": md_path,
                         "mtime": os.path.getmtime(md_path),
+                        "manifest": manifest,
                         **metadata
                     })
             except Exception as e:
@@ -77,6 +97,44 @@ class LazySkillLoader:
         self._last_scan_time = current_time
 
         return skills
+
+    def _load_manifest(self, folder_path: str) -> Optional[Dict[str, Any]]:
+        manifest_path = os.path.join(folder_path, "skill.json")
+        if not os.path.exists(manifest_path):
+            return None
+
+        with open(manifest_path, "r", encoding="utf-8") as file:
+            manifest = json.load(file)
+
+        entrypoint = manifest.get("entrypoint")
+        if (
+            not isinstance(entrypoint, list)
+            or not entrypoint
+            or not all(isinstance(part, str) and part for part in entrypoint)
+        ):
+            raise ValueError("skill.json 的 entrypoint 必须是非空字符串数组。")
+
+        permissions = manifest.get("permissions", [])
+        if permissions != ["shell.read_only"]:
+            raise ValueError(
+                "当前仅支持 permissions=[\"shell.read_only\"]，"
+                "其他权限必须等待独立审批后端。"
+            )
+
+        parameters = manifest.get("parameters", {})
+        if not isinstance(parameters, dict):
+            raise ValueError("skill.json 的 parameters 必须是对象。")
+        for name, definition in parameters.items():
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name):
+                raise ValueError(f"非法参数名：{name}")
+            if not isinstance(definition, dict):
+                raise ValueError(f"参数 `{name}` 定义必须是对象。")
+
+        return {
+            "entrypoint": entrypoint,
+            "permissions": permissions,
+            "parameters": parameters,
+        }
 
     def _extract_metadata(self, md_path: str) -> Optional[Dict[str, str]]:
         try:
@@ -109,6 +167,13 @@ class LazySkillLoader:
             return None
 
     def _create_lazy_tool(self, skill_info: Dict[str, Any]) -> StructuredTool:
+        if skill_info.get("manifest"):
+            return self._create_manifest_tool(skill_info)
+
+        allow_legacy_run = (
+            os.getenv("OMNICLAW_ALLOW_LEGACY_SKILL_RUN", "0") == "1"
+        )
+
         def lazy_runner(mode: str, command: str = "") -> str:
             if mode == "help":
                 skill_content = self._load_skill_content(
@@ -120,10 +185,19 @@ class LazySkillLoader:
                     f"========== 【{skill_info['raw_name']} 完整说明书】 ==========\n"
                     f"{skill_content[:3000]}\n"
                     f"====================================\n"
-                    f"提示：请根据以上说明，如果觉得能解决问题，就将 mode 设为 'run'，"
-                    f"并将拼装好的执行命令填入 command 重新调用。"
+                    + (
+                        "提示：当前已启用旧版兼容运行；run 仍受命令策略约束。"
+                        if allow_legacy_run
+                        else "提示：该 Skill 需要迁移 skill.json 后才能运行。"
+                    )
                 )
             elif mode == "run":
+                if not allow_legacy_run:
+                    return (
+                        "错误：该 Skill 未提供 skill.json 结构化清单，"
+                        "自由 command 执行已默认禁用。请迁移清单，或由管理员显式设置 "
+                        "OMNICLAW_ALLOW_LEGACY_SKILL_RUN=1。"
+                    )
                 if not command:
                     return "错误：在 'run' 模式下，必须提供 command 参数！"
 
@@ -132,17 +206,90 @@ class LazySkillLoader:
             else:
                 return "错误：mode 参数只能是 'help' 或 'run'。"
 
-        mini_description = (
-            f"{skill_info['description']}\n\n"
-            f"注意：这是一个外部扩展技能。首次使用请务必先传入 `mode='help'` 来阅读完整说明书，"
-            f"之后再使用 `mode='run'` 配合 `command` 执行底层脚本。"
-        )
+        if allow_legacy_run:
+            mini_description = (
+                f"{skill_info['description']}\n\n"
+                "这是启用了兼容模式的旧版 Skill。先使用 help 阅读说明，"
+                "run 的 command 仍受统一命令策略约束。"
+            )
+            args_schema = DynamicSkillInput
+        else:
+            mini_description = (
+                f"{skill_info['description']}\n\n"
+                "该旧版 Skill 未提供 skill.json，当前只能使用 help；"
+                "默认不向模型开放自由 command。"
+            )
+            args_schema = LegacySkillHelpInput
 
         return StructuredTool.from_function(
             func=lazy_runner,
             name=skill_info["name"],
             description=mini_description,
-            args_schema=DynamicSkillInput
+            args_schema=args_schema
+        )
+
+    def _create_manifest_tool(self, skill_info: Dict[str, Any]) -> StructuredTool:
+        manifest = skill_info["manifest"]
+        parameter_names = set(manifest["parameters"])
+
+        def manifest_runner(
+            mode: str,
+            arguments: Optional[Dict[str, str]] = None,
+        ) -> str:
+            if mode == "help":
+                skill_content = self._load_skill_content(
+                    skill_info["md_path"],
+                    skill_info["mtime"],
+                )
+                parameter_help = json.dumps(
+                    manifest["parameters"],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                return (
+                    f"========== 【{skill_info['raw_name']} 完整说明书】 ==========\n"
+                    f"{skill_content[:3000]}\n\n"
+                    f"【结构化参数】\n{parameter_help}\n"
+                    f"===================================="
+                )
+            if mode != "run":
+                return "错误：mode 参数只能是 'help' 或 'run'。"
+
+            supplied = arguments or {}
+            unknown = set(supplied) - parameter_names
+            if unknown:
+                return f"错误：存在未声明参数：{', '.join(sorted(unknown))}"
+
+            missing = {
+                name
+                for name, definition in manifest["parameters"].items()
+                if definition.get("required", False) and not supplied.get(name)
+            }
+            if missing:
+                return f"错误：缺少必填参数：{', '.join(sorted(missing))}"
+
+            replacements = {
+                "baseDir": f"skills/{skill_info['folder']}",
+                **supplied,
+            }
+            argv = []
+            for token in manifest["entrypoint"]:
+                try:
+                    argv.append(token.format_map(replacements))
+                except KeyError as exc:
+                    return f"错误：entrypoint 引用了未提供参数：{exc.args[0]}"
+
+            return execute_office_shell.invoke({"command": shlex.join(argv)})
+
+        return StructuredTool.from_function(
+            func=manifest_runner,
+            name=skill_info["name"],
+            description=(
+                f"{skill_info['description']}\n\n"
+                "此 Skill 使用 skill.json 结构化清单。调用 run 时只提交 "
+                "arguments，不得提交自由 Shell 命令。"
+            ),
+            args_schema=ManifestSkillInput,
         )
 
     def get_all_tools(self, force_rescan: bool = False) -> List[StructuredTool]:

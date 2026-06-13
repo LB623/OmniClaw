@@ -4,6 +4,7 @@ Tests for the single-agent architecture.
 Covers: heartbeat event handling, bulk delete refusal, multi-step tool
 calls, context trimming with tool messages, and agent→tools→agent loop.
 """
+import asyncio
 from unittest.mock import patch, MagicMock, AsyncMock
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 from langchain_core.tools import tool
@@ -13,6 +14,8 @@ from omniclaw.core.agent import (
     build_agent_tools,
     _is_bulk_delete_request,
     _get_scheduled_task_description,
+    _contains_tool_protocol_markup,
+    _tool_budget_state,
 )
 from omniclaw.core.context import AgentState
 
@@ -207,6 +210,333 @@ class TestSingleAgentToolCalling:
             assert state["messages"][-1].content == "你好！有什么可以帮你的？"
             tool_messages = [m for m in state["messages"] if isinstance(m, ToolMessage)]
             assert len(tool_messages) == 0
+
+    def test_async_agent_uses_model_ainvoke(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+            mock_llm.ainvoke = AsyncMock(
+                return_value=AIMessage(content="async response")
+            )
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_provider.return_value = mock_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = asyncio.run(app.ainvoke({
+                "messages": [HumanMessage(content="hello")],
+                "summary": "",
+            }))
+
+            assert state["messages"][-1].content == "async response"
+            mock_llm.ainvoke.assert_awaited()
+
+
+class TestToolBudgets:
+    @staticmethod
+    def _tool_history(count: int, *, name: str = "calculator"):
+        messages = [HumanMessage(content="current request")]
+        for index in range(count):
+            call_id = f"call-{index}"
+            args = (
+                {"url": f"https://example.com/{index}"}
+                if name == "fetch_https_text"
+                else {"expression": f"{index}+1"}
+            )
+            messages.extend([
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": name,
+                        "args": args,
+                        "id": call_id,
+                    }],
+                ),
+                ToolMessage(
+                    content="result",
+                    tool_call_id=call_id,
+                    name=name,
+                ),
+            ])
+        return messages
+
+    def test_budget_counts_only_latest_user_turn(self):
+        messages = [
+            *self._tool_history(4),
+            HumanMessage(content="new request"),
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "fetch_https_text",
+                    "args": {"url": "https://example.com/new"},
+                    "id": "new-call",
+                }],
+            ),
+            ToolMessage(
+                content="result",
+                tool_call_id="new-call",
+                name="fetch_https_text",
+            ),
+        ]
+
+        total, fetches, urls = _tool_budget_state(messages)
+
+        assert total == 1
+        assert fetches == 1
+        assert urls == {"https://example.com/new"}
+
+    def test_total_budget_forces_unbound_final_response(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            base_llm.invoke.return_value = AIMessage(content="基于已有结果回答")
+            mock_provider.return_value = base_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": self._tool_history(5),
+                "summary": "",
+            })
+
+        assert state["messages"][-1].content == "基于已有结果回答"
+        base_llm.invoke.assert_called_once()
+        all_tools_llm.invoke.assert_not_called()
+
+    def test_https_budget_disables_all_tools(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            base_llm.invoke.return_value = AIMessage(
+                content="使用已有网页结果回答",
+            )
+            mock_provider.return_value = base_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": self._tool_history(
+                    3,
+                    name="fetch_https_text",
+                ),
+                "summary": "",
+            })
+
+        assert state["messages"][-1].content == "使用已有网页结果回答"
+        base_llm.invoke.assert_called_once()
+        all_tools_llm.invoke.assert_not_called()
+
+    def test_duplicate_fetch_url_does_not_execute_network(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            all_tools_llm.invoke.side_effect = [
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "fetch_https_text",
+                        "args": {"url": "https://example.com/news"},
+                        "id": "duplicate-call",
+                    }],
+                ),
+                AIMessage(content="使用第一次抓取结果回答"),
+            ]
+            mock_provider.return_value = base_llm
+            existing_messages = [
+                HumanMessage(content="查看新闻"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "fetch_https_text",
+                        "args": {"url": "https://example.com/news"},
+                        "id": "first-call",
+                    }],
+                ),
+                ToolMessage(
+                    content="first result",
+                    tool_call_id="first-call",
+                    name="fetch_https_text",
+                ),
+            ]
+
+            with patch(
+                "omniclaw.core.tools.sandbox_tools.urllib.request.build_opener",
+            ) as build_opener:
+                app = create_agent_app(
+                    provider_name="openai",
+                    model_name="gpt-4o-mini",
+                )
+                state = app.invoke({
+                    "messages": existing_messages,
+                    "summary": "",
+                })
+
+        build_opener.assert_not_called()
+        duplicate_results = [
+            message
+            for message in state["messages"]
+            if isinstance(message, ToolMessage)
+            and message.tool_call_id == "duplicate-call"
+        ]
+        assert len(duplicate_results) == 1
+        assert "禁止重复抓取" in duplicate_results[0].content
+        assert state["messages"][-1].content == "使用第一次抓取结果回答"
+
+    def test_detects_dsml_protocol_leak(self):
+        leaked = AIMessage(
+            content=(
+                '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke '
+                'name="list_office_files">'
+            ),
+        )
+
+        assert _contains_tool_protocol_markup(leaked)
+        assert not _contains_tool_protocol_markup(
+            AIMessage(content="普通最终答复"),
+        )
+
+    def test_dsml_protocol_leak_retries_without_tools(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            base_llm.invoke.side_effect = [
+                AIMessage(
+                    content=(
+                        "<｜｜DSML｜｜tool_calls>"
+                        '<｜｜DSML｜｜invoke name="list_office_files">'
+                    ),
+                ),
+                AIMessage(content="根据已有资料整理的今日新闻"),
+            ]
+            mock_provider.return_value = base_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": self._tool_history(
+                    3,
+                    name="fetch_https_text",
+                ),
+                "summary": "",
+            })
+
+        assert state["messages"][-1].content == "根据已有资料整理的今日新闻"
+        assert base_llm.invoke.call_count == 2
+        recovery_messages = base_llm.invoke.call_args_list[1].args[0]
+        assert len(recovery_messages) == 2
+        assert "禁止输出任何工具协议" in recovery_messages[1].content
+        assert not any(
+            isinstance(message, ToolMessage)
+            for message in recovery_messages
+        )
+
+    def test_repeated_dsml_protocol_leak_returns_safe_error(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            base_llm.invoke.return_value = AIMessage(
+                content="<｜｜DSML｜｜tool_calls>",
+            )
+            mock_provider.return_value = base_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": self._tool_history(
+                    3,
+                    name="fetch_https_text",
+                ),
+                "summary": "",
+            })
+
+        assert "内部工具协议" in state["messages"][-1].content
+        assert "DSML" not in state["messages"][-1].content
+
+    def test_parallel_fetch_batch_is_capped_before_execution(self, monkeypatch):
+        monkeypatch.setenv("OMNICLAW_MAX_HTTPS_FETCHES_PER_TURN", "3")
+        fetched_urls = []
+
+        @tool("fetch_https_text")
+        def fake_fetch_https_text(url: str) -> str:
+            """Fetch test text."""
+            fetched_urls.append(url)
+            return "fetched"
+
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            all_tools_llm.invoke.return_value = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "fetch_https_text",
+                        "args": {"url": f"https://example.com/{index}"},
+                        "id": f"batch-{index}",
+                    }
+                    for index in range(4)
+                ],
+            )
+            base_llm.invoke.return_value = AIMessage(
+                content="根据前三个结果完成回答",
+            )
+            mock_provider.return_value = base_llm
+
+            import omniclaw.core.agent as agent_module
+            test_default_tools = [
+                (
+                    fake_fetch_https_text
+                    if existing_tool.name == "fetch_https_text"
+                    else existing_tool
+                )
+                for existing_tool in agent_module._DEFAULT_TOOLS
+            ]
+            with patch.object(
+                agent_module,
+                "_DEFAULT_TOOLS",
+                test_default_tools,
+            ):
+                app = create_agent_app(
+                    provider_name="openai",
+                    model_name="gpt-4o-mini",
+                )
+                state = app.invoke({
+                    "messages": [HumanMessage(content="今日新闻")],
+                    "summary": "",
+                })
+
+        assert fetched_urls == [
+            "https://example.com/0",
+            "https://example.com/1",
+            "https://example.com/2",
+        ]
+        tool_messages = [
+            message
+            for message in state["messages"]
+            if isinstance(message, ToolMessage)
+        ]
+        assert [message.tool_call_id for message in tool_messages] == [
+            "batch-0",
+            "batch-1",
+            "batch-2",
+            "batch-3",
+        ]
+        assert "工具预算已用完" in tool_messages[-1].content
+        assert state["messages"][-1].content == "根据前三个结果完成回答"
 
 
 # ============================================================
