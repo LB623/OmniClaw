@@ -131,6 +131,89 @@ class DockerExecutionBackend:
         )
 
 
+class DockerPythonExecutionBackend:
+    """在只读、禁网、非 root 的 Docker 容器中运行单个 Python 文件。"""
+
+    name = "docker-python"
+
+    def __init__(
+        self,
+        *,
+        runner: Runner = subprocess.run,
+        image: str | None = None,
+    ):
+        self._runner = runner
+        self._image = image or os.getenv(
+            "OMNICLAW_PYTHON_DOCKER_IMAGE",
+            "python:3.11-slim",
+        )
+
+    def execute(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: str,
+        timeout: int,
+    ) -> ExecutionResult:
+        if len(argv) != 1:
+            raise ValueError("Python 执行后端只接受一个脚本相对路径。")
+
+        docker = shutil.which("docker")
+        if docker is None:
+            raise RuntimeError("系统未安装 docker CLI，无法运行 Python 文件。")
+
+        command = [
+            docker,
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            os.getenv("OMNICLAW_PYTHON_PIDS_LIMIT", "32"),
+            "--memory",
+            os.getenv("OMNICLAW_PYTHON_MEMORY", "128m"),
+            "--cpus",
+            os.getenv("OMNICLAW_PYTHON_CPUS", "0.5"),
+            "--user",
+            os.getenv("OMNICLAW_PYTHON_CONTAINER_USER", "65534:65534"),
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=32m",
+            "--mount",
+            (
+                f"type=bind,src={os.path.realpath(cwd)},"
+                "dst=/workspace,readonly"
+            ),
+            "--workdir",
+            "/workspace",
+            self._image,
+            "python",
+            "-B",
+            "--",
+            argv[0],
+        ]
+        result = self._runner(
+            command,
+            shell=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return ExecutionResult(
+            backend=self.name,
+            returncode=result.returncode,
+            stdout=result.stdout or "",
+            stderr=result.stderr or "",
+        )
+
+
 def get_execution_backend(
     name: str | None = None,
     *,

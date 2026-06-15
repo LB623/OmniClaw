@@ -68,8 +68,12 @@ def compact_tool_messages(messages: list) -> list:
         preview = content[: min(2000, threshold // 2)]
         compact_content = (
             f"{preview}\n\n"
-            f"...[工具结果共 {len(content)} 字符，完整内容已保存至 "
-            f"{artifact_path}]"
+            f"...[工具结果共 {len(content)} 字符，当前仅提供前 "
+            f"{len(preview)} 字符。完整内容已保存到内部归档 "
+            f"{artifact_path}，仅用于系统留存，不能使用 "
+            "read_office_file 或其他 office 工具读取。"
+            "若当前预览不足，请缩小原始查询范围、增加过滤条件或减少返回数量，"
+            "不要尝试读取该内部归档。]"
         )
         compacted.append(message.model_copy(update={"content": compact_content}))
     return compacted

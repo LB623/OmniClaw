@@ -393,3 +393,44 @@ Monitor 分别维护日志监听状态和运行时状态，通过 PID 存活性�
 - Pattern-Key: separate-log-tail-health-from-runtime-liveness
 
 ---
+
+## [LRN-20260615-001] task_review
+
+**Priority**: high
+**Status**: resolved
+**Area**: tools
+
+### 内容
+实现可恢复删除时，只校验待删除目标的路径和符号链接还不够。回收站根目录也是一个写入边界；
+如果它被预先替换为指向工作区外的符号链接，后续创建条目和移动文件仍可能越过沙盒。
+
+### 建议修复
+在产生任何移动副作用前，同时校验删除目标和回收站根目录。回收站已存在时必须是非符号链接的
+真实目录；目标必须通过工作区路径检查、逐路径组件符号链接检查和 `lstat` 普通文件检查。
+增加“回收站根目录为符号链接时原文件保持不变”的回归测试。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: validate-both-source-and-trash-destination-boundaries
+
+---
+
+## [LRN-20260615-002] best_practice
+
+**Priority**: medium
+**Status**: resolved
+**Area**: infra
+
+### 内容
+将 `docker run` 的首次镜像拉取包含在脚本执行超时中，会把镜像准备时间误判为用户代码超时。
+短超时还可能中断拉取，使同一请求既没有真实运行，也没有清晰说明缺少运行镜像。
+
+### 建议修复
+交互式代码运行使用 `docker run --pull never`，只度量容器和脚本本身的执行时间。镜像安装作为
+独立运维步骤显式完成；缺少镜像时立即返回可操作错误，不在 Agent 工具调用中隐式下载。
+
+### 元数据
+- Source: task_review
+- Pattern-Key: separate-container-image-provisioning-from-code-timeout
+
+---

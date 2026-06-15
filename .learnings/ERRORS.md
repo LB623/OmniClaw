@@ -29,3 +29,32 @@ zsh: command not found: pytest
 - See Also: none
 
 ---
+
+## [ERR-20260615-001] 沙箱权限阻止创建 Git 分支
+
+**Priority**: medium
+**Status**: resolved
+**Area**: infra
+
+### 摘要
+工作区允许修改项目文件，但默认权限不能写入 `.git/refs`，导致创建发布分支失败。
+
+### 错误信息
+```text
+fatal: cannot lock ref 'refs/heads/codex/runtime-safety-governance':
+unable to create directory for .git/refs/heads/codex/runtime-safety-governance
+```
+
+### 上下文
+- 命令：`git switch -c codex/runtime-safety-governance`
+- 环境：Codex workspace-write 沙箱，项目文件可写但 Git 元数据受限
+
+### 建议修复
+确认分支名称和操作范围后，通过受控权限执行 Git 元数据写入，不要改用手工创建
+`.git/refs` 或其他绕过方式。
+
+### 元数据
+- Reproducible: yes
+- See Also: none
+
+---

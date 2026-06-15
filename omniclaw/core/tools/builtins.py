@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from .base import omniclaw_tool, make_error
 from .safe_math import SafeMathError, evaluate_math_expression
 import os
@@ -51,11 +51,19 @@ def save_user_profile(new_content: str) -> str:
 @omniclaw_tool
 def get_current_time() -> str:
     """
-    获取当前的系统时间和日期。
+    获取当前的本地时间、UTC 时间和过去 24 小时的 UTC 起点。
     当用户询问"现在几点"、"今天星期几"、"今天几号"等与当前时间相关的问题时，调用此工具。
+    需要构造最近 24 小时查询时，直接使用返回的“过去24小时 UTC 起点”，不要自行按日期零点换算。
     """
-    now = datetime.now()
-    return f"当前本地系统时间是: {now.strftime('%Y-%m-%d %H:%M:%S')}"
+    local_now = datetime.now().astimezone()
+    utc_now = local_now.astimezone(timezone.utc)
+    since_24h = utc_now - timedelta(hours=24)
+    return (
+        f"当前本地系统时间是: {local_now.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"本地 ISO 时间: {local_now.isoformat(timespec='seconds')}\n"
+        f"UTC ISO 时间: {utc_now.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+        f"过去24小时 UTC 起点: {since_24h.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+    )
 
 
 @omniclaw_tool

@@ -23,9 +23,30 @@ class TestGetCurrentTime:
     def test_returns_valid_format(self):
         result = get_current_time.invoke({})
         assert "当前本地系统时间是:" in result
-        # Should contain a date in YYYY-MM-DD format
-        import re
-        assert re.search(r"\d{4}-\d{2}-\d{2}", result)
+        assert "本地 ISO 时间:" in result
+        assert "UTC ISO 时间:" in result
+        assert "过去24小时 UTC 起点:" in result
+
+    def test_utc_fields_are_consistent(self):
+        from datetime import datetime, timedelta, timezone
+
+        result = get_current_time.invoke({})
+        fields = dict(
+            line.split(": ", 1)
+            for line in result.splitlines()
+        )
+        local_time = datetime.fromisoformat(fields["本地 ISO 时间"])
+        utc_time = datetime.fromisoformat(
+            fields["UTC ISO 时间"].replace("Z", "+00:00")
+        )
+        since_24h = datetime.fromisoformat(
+            fields["过去24小时 UTC 起点"].replace("Z", "+00:00")
+        )
+
+        assert local_time.utcoffset() is not None
+        assert utc_time.tzinfo == timezone.utc
+        assert local_time.astimezone(timezone.utc) == utc_time
+        assert utc_time - since_24h == timedelta(hours=24)
 
     def test_returns_different_time_on_second_call(self):
         t1 = get_current_time.invoke({})

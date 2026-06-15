@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 
 from omniclaw.core.execution import (
     DockerExecutionBackend,
+    DockerPythonExecutionBackend,
     LocalPolicyExecutionBackend,
     get_execution_backend,
 )
@@ -47,6 +48,52 @@ def test_docker_backend_applies_isolation_flags(tmp_path):
     assert "no-new-privileges" in command
     assert "alpine:test" in command
     assert command[-2:] == ["ls", "."]
+
+
+def test_docker_python_backend_applies_strict_isolation(tmp_path):
+    runner = Mock(return_value=_completed(stdout="script output"))
+    backend = DockerPythonExecutionBackend(
+        runner=runner,
+        image="python:test",
+    )
+
+    with patch(
+        "omniclaw.core.execution.shutil.which",
+        return_value="/usr/local/bin/docker",
+    ):
+        result = backend.execute(
+            ["examples/demo.py"],
+            cwd=str(tmp_path),
+            timeout=5,
+        )
+
+    command = runner.call_args.args[0]
+    assert result.backend == "docker-python"
+    assert "--pull" in command and "never" in command
+    assert "--network" in command and "none" in command
+    assert "--read-only" in command
+    assert "--cap-drop" in command and "ALL" in command
+    assert "no-new-privileges" in command
+    assert "--user" in command and "65534:65534" in command
+    mount = command[command.index("--mount") + 1]
+    assert "dst=/workspace,readonly" in mount
+    assert "python:test" in command
+    assert command[-4:] == ["python", "-B", "--", "examples/demo.py"]
+    assert runner.call_args.kwargs["shell"] is False
+
+
+def test_docker_python_backend_rejects_multiple_arguments(tmp_path):
+    backend = DockerPythonExecutionBackend(runner=Mock())
+
+    try:
+        backend.execute(
+            ["demo.py", "--unsafe"],
+            cwd=str(tmp_path),
+            timeout=5,
+        )
+        assert False, "expected ValueError"
+    except ValueError as exc:
+        assert "只接受一个脚本相对路径" in str(exc)
 
 
 def test_unknown_backend_is_rejected():

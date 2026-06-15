@@ -29,6 +29,7 @@
 - [危险命令安全加固实施结果](reports/dangerous-command-safety-implementation-result.md)
 - [P0 运行时加固实施报告](reports/p0-runtime-hardening-20260612.md)：SQLite 动态调度、Provider、计算器、日志和文件写入加固。
 - [P1 运行时架构改造实施报告](reports/p1-runtime-architecture-20260612.md)：执行后端、Skill 清单、异步取消、Token Budget 和 Artifact。
+- [工具预算运行时修复报告（2026-06-15）](reports/tool-budget-runtime-fix-20260615.md)：实际执行计费、预算拦截收尾、当前轮证据隔离和终端合并提示。
 
 ## 故障复盘
 

@@ -83,9 +83,20 @@ class AgentState(TypedDict):
 - 消息按 "轮次" 分组（一个 `HumanMessage` 到下一个 `HumanMessage`），tool call/result 在轮次内被整体保留
 - 使用 `OMNICLAW_CONTEXT_TOKEN_BUDGET` 控制发送给模型的历史预算，默认 12,000 Token
 - 从最新轮次向前保留，达到预算时丢弃最旧的完整轮次，不拆散工具调用链
+- 如果最新完整轮次本身仍超过预算，仅压缩发送给模型的消息副本；消息类型、tool call ID 和 tool result 关联保持不变
 - 丢弃的消息通过 LLM 摘要压缩为 <150 字的 `summary` 存储
 - 旧消息通过 `RemoveMessage` 从 LangGraph 状态中物理删除
 - 超过阈值的工具结果完整写入 `workspace/artifacts/`，模型上下文只保留预览和 Artifact 路径
+
+### 工具预算治理
+
+- 每个用户轮次同时受调用次数、HTTPS 抓取次数和加权单位约束
+- 普通读取与计算工具成本为 1，网页抓取和写入类操作通常为 2，Shell、Python 与删除类操作为 3
+- 剩余预算达到软阈值时，System Prompt 注入实时预算状态并要求减少低信息增益探索
+- 最后的收尾预算只绑定读取、计算和状态检查工具，写入、执行、删除和新抓取不可用
+- 任一硬上限耗尽后切换到未绑定工具的 LLM，确定性剥夺工具调用能力
+- 降级回答携带 `tool_call_limit_exhausted`、`https_fetch_limit_exhausted` 或
+  `tool_unit_budget_exhausted` 等终止原因，并强制区分已确认事实、未确认事项、结论和当前限制
 
 ### Skill 清单
 

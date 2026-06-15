@@ -2,6 +2,7 @@
 Tests for sandbox tools: file listing, reading, writing, and shell execution.
 """
 import os
+import json
 import socket
 from email.message import Message
 from unittest.mock import MagicMock, patch
@@ -12,9 +13,12 @@ from omniclaw.core.tools.sandbox_tools import (
     list_office_files,
     read_office_file,
     write_office_file,
+    trash_office_path,
+    run_python_file,
     fetch_https_text,
     execute_office_shell,
 )
+from omniclaw.core.execution import ExecutionResult
 
 
 class TestGetSafePath:
@@ -107,6 +111,30 @@ class TestReadOfficeFile:
 
         result = read_office_file.invoke({"filepath": "does_not_exist.txt"})
         assert "不存在" in result
+
+    @pytest.mark.parametrize(
+        "filepath",
+        [
+            "artifacts/result.txt",
+            "./artifacts/result.txt",
+            "../artifacts/result.txt",
+            "workspace/artifacts/result.txt",
+        ],
+    )
+    def test_rejects_internal_artifact_reference(
+        self,
+        temp_workspace,
+        filepath,
+    ):
+        import omniclaw.core.tools.sandbox_tools as st
+        st.OFFICE_DIR = os.path.join(temp_workspace, "office")
+
+        result = read_office_file.invoke({"filepath": filepath})
+
+        assert result.startswith("[ERROR|validation]")
+        assert "系统内部归档" in result
+        assert "不能使用 read_office_file" in result
+        assert "缩小原始查询范围" in result
 
     def test_rejects_read_through_symlink(self, temp_workspace):
         import omniclaw.core.tools.sandbox_tools as st
@@ -245,6 +273,245 @@ class TestWriteOfficeFile:
 
         assert "越权拦截" in result
         assert not os.path.exists(os.path.join(outside, "created.txt"))
+
+
+class TestTrashOfficePath:
+    def test_moves_file_to_recoverable_trash(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+
+        original_path = os.path.join(office, "reports", "result.md")
+        os.makedirs(os.path.dirname(original_path))
+        with open(original_path, "w", encoding="utf-8") as file:
+            file.write("important result")
+
+        result = trash_office_path.invoke({"path": "reports/result.md"})
+
+        assert "已移入可恢复回收站" in result
+        assert not os.path.exists(original_path)
+        entries = os.listdir(os.path.join(office, ".trash"))
+        assert len(entries) == 1
+        trash_entry = os.path.join(office, ".trash", entries[0])
+        stored_path = os.path.join(
+            trash_entry,
+            "files",
+            "reports",
+            "result.md",
+        )
+        assert open(stored_path, encoding="utf-8").read() == "important result"
+        with open(
+            os.path.join(trash_entry, "metadata.json"),
+            encoding="utf-8",
+        ) as file:
+            metadata = json.load(file)
+        assert metadata["original_path"] == "reports/result.md"
+        assert metadata["stored_path"] == "files/reports/result.md"
+        assert metadata["type"] == "file"
+        assert metadata["trash_id"] == entries[0]
+
+    def test_rejects_directory(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        os.makedirs(os.path.join(office, "reports"))
+
+        result = trash_office_path.invoke({"path": "reports"})
+
+        assert result.startswith("[ERROR|validation]")
+        assert os.path.isdir(os.path.join(office, "reports"))
+
+    @pytest.mark.parametrize("path", ["", ".", ".trash", ".trash/item.txt"])
+    def test_rejects_protected_targets(self, temp_workspace, path):
+        import omniclaw.core.tools.sandbox_tools as st
+        st.OFFICE_DIR = os.path.join(temp_workspace, "office")
+
+        result = trash_office_path.invoke({"path": path})
+
+        assert result.startswith(("[ERROR|validation]", "[ERROR|permission]"))
+
+    def test_rejects_symlink_file(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        target = os.path.join(office, "target.txt")
+        with open(target, "w", encoding="utf-8") as file:
+            file.write("keep")
+        os.symlink(target, os.path.join(office, "link.txt"))
+
+        result = trash_office_path.invoke({"path": "link.txt"})
+
+        assert result.startswith("[ERROR|permission]")
+        assert os.path.exists(target)
+        assert os.path.islink(os.path.join(office, "link.txt"))
+
+    def test_rejects_path_through_symlinked_directory(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        outside = os.path.join(temp_workspace, "outside")
+        os.makedirs(outside)
+        outside_file = os.path.join(outside, "secret.txt")
+        with open(outside_file, "w", encoding="utf-8") as file:
+            file.write("secret")
+        os.symlink(outside, os.path.join(office, "outside-link"))
+        st.OFFICE_DIR = office
+
+        result = trash_office_path.invoke({
+            "path": "outside-link/secret.txt",
+        })
+
+        assert result.startswith("[ERROR|permission]")
+        assert os.path.exists(outside_file)
+
+    def test_rejects_symlinked_trash_root(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        outside = os.path.join(temp_workspace, "outside-trash")
+        os.makedirs(outside)
+        os.symlink(outside, os.path.join(office, ".trash"))
+        st.OFFICE_DIR = office
+        original_path = os.path.join(office, "important.txt")
+        with open(original_path, "w", encoding="utf-8") as file:
+            file.write("keep")
+
+        result = trash_office_path.invoke({"path": "important.txt"})
+
+        assert result.startswith("[ERROR|permission]")
+        assert os.path.exists(original_path)
+        assert not os.listdir(outside)
+
+    def test_metadata_failure_restores_original(
+        self,
+        temp_workspace,
+    ):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        original_path = os.path.join(office, "important.txt")
+        with open(original_path, "w", encoding="utf-8") as file:
+            file.write("keep")
+
+        with patch(
+            "omniclaw.core.tools.sandbox_tools._atomic_write_text",
+            side_effect=OSError("metadata failed"),
+        ):
+            result = trash_office_path.invoke({"path": "important.txt"})
+
+        assert result.startswith("[ERROR|execution_error]")
+        assert open(original_path, encoding="utf-8").read() == "keep"
+        trash_root = os.path.join(office, ".trash")
+        assert not os.path.exists(trash_root) or not os.listdir(trash_root)
+
+
+class TestRunPythonFile:
+    def test_executes_file_with_docker_backend(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        script_path = os.path.join(office, "tuple_practice.py")
+        with open(script_path, "w", encoding="utf-8") as file:
+            file.write("print('hello')")
+
+        with patch(
+            "omniclaw.core.tools.sandbox_tools."
+            "DockerPythonExecutionBackend"
+        ) as backend_type:
+            backend_type.return_value.execute.return_value = ExecutionResult(
+                backend="docker-python",
+                returncode=0,
+                stdout="hello\n",
+                stderr="",
+            )
+            result = run_python_file.invoke({
+                "filepath": "tuple_practice.py",
+            })
+
+        assert "执行后端：docker-python" in result
+        assert "[STDOUT]\nhello" in result
+        backend_type.return_value.execute.assert_called_once_with(
+            ["tuple_practice.py"],
+            cwd=office,
+            timeout=15,
+        )
+
+    def test_nonzero_exit_returns_structured_error(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        with open(
+            os.path.join(office, "broken.py"),
+            "w",
+            encoding="utf-8",
+        ) as file:
+            file.write("raise RuntimeError('boom')")
+
+        with patch(
+            "omniclaw.core.tools.sandbox_tools."
+            "DockerPythonExecutionBackend"
+        ) as backend_type:
+            backend_type.return_value.execute.return_value = ExecutionResult(
+                backend="docker-python",
+                returncode=1,
+                stdout="",
+                stderr="RuntimeError: boom",
+            )
+            result = run_python_file.invoke({"filepath": "broken.py"})
+
+        assert result.startswith("[ERROR|execution_error]")
+        assert "退出码：1" in result
+        assert "RuntimeError: boom" in result
+
+    @pytest.mark.parametrize(
+        "filepath",
+        ["", ".", "notes.txt", "../outside.py", "/tmp/outside.py"],
+    )
+    def test_rejects_invalid_paths(self, temp_workspace, filepath):
+        import omniclaw.core.tools.sandbox_tools as st
+        st.OFFICE_DIR = os.path.join(temp_workspace, "office")
+
+        result = run_python_file.invoke({"filepath": filepath})
+
+        assert result.startswith(("[ERROR|validation]", "[ERROR|permission]"))
+
+    def test_rejects_symlink_file(self, temp_workspace):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        target = os.path.join(office, "target.py")
+        with open(target, "w", encoding="utf-8") as file:
+            file.write("print('keep')")
+        os.symlink(target, os.path.join(office, "link.py"))
+
+        result = run_python_file.invoke({"filepath": "link.py"})
+
+        assert result.startswith("[ERROR|permission]")
+
+    def test_reports_docker_unavailable_without_simulation(
+        self,
+        temp_workspace,
+    ):
+        import omniclaw.core.tools.sandbox_tools as st
+        office = os.path.join(temp_workspace, "office")
+        st.OFFICE_DIR = office
+        with open(
+            os.path.join(office, "demo.py"),
+            "w",
+            encoding="utf-8",
+        ) as file:
+            file.write("print('real output')")
+
+        with patch(
+            "omniclaw.core.tools.sandbox_tools."
+            "DockerPythonExecutionBackend"
+        ) as backend_type:
+            backend_type.return_value.execute.side_effect = RuntimeError(
+                "Docker daemon 不可用"
+            )
+            result = run_python_file.invoke({"filepath": "demo.py"})
+
+        assert result.startswith("[ERROR|execution_error]")
+        assert "Docker daemon 不可用" in result
+        assert "real output" not in result
 
 
 class TestExecuteOfficeShell:

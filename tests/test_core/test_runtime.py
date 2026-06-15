@@ -1,6 +1,6 @@
 import asyncio
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from omniclaw.core.runtime import AgentSession, RuntimeEventType
 
@@ -29,7 +29,11 @@ class _FakeApp:
                 "id": "call-1",
             }],
         )]}}
-        yield {"tools": {"messages": []}}
+        yield {"tools": {"messages": [ToolMessage(
+            content="表达式结果是 2",
+            tool_call_id="call-1",
+            name="calculator",
+        )]}}
         yield {"agent": {"messages": [AIMessage(content="2", id="answer")]}}
 
 
@@ -45,8 +49,75 @@ def test_agent_session_emits_typed_events():
     event_types = [event.type for event in events]
     assert RuntimeEventType.TURN_STARTED in event_types
     assert RuntimeEventType.TOOL_STARTED in event_types
+    assert RuntimeEventType.TOOL_FINISHED in event_types
     assert RuntimeEventType.MESSAGE in event_types
     assert event_types[-1] == RuntimeEventType.TURN_FINISHED
+    finished = next(
+        event
+        for event in events
+        if event.type == RuntimeEventType.TOOL_FINISHED
+    )
+    assert finished.data == {"name": "calculator", "success": True}
+
+
+def test_agent_session_marks_failed_tool_result():
+    class FailedToolApp(_FakeApp):
+        async def astream(self, inputs, config, stream_mode):
+            yield {"tools": {"messages": [ToolMessage(
+                content="[ERROR|permission] denied",
+                tool_call_id="call-1",
+                name="execute_office_shell",
+            )]}}
+
+    async def run():
+        session = AgentSession(FailedToolApp(), {})
+        return [event async for event in session.stream("run")]
+
+    events = asyncio.run(run())
+    finished = next(
+        event
+        for event in events
+        if event.type == RuntimeEventType.TOOL_FINISHED
+    )
+    assert finished.data == {
+        "name": "execute_office_shell",
+        "success": False,
+    }
+
+
+def test_agent_session_groups_budget_blocked_results():
+    class BudgetBlockedApp(_FakeApp):
+        async def astream(self, inputs, config, stream_mode):
+            yield {"tools": {"messages": [
+                ToolMessage(
+                    content=(
+                        "[ERROR|validation|tool_reserve_restricted] blocked"
+                    ),
+                    tool_call_id=f"call-{index}",
+                    name="fetch_https_text",
+                )
+                for index in range(4)
+            ]}}
+
+    async def run():
+        session = AgentSession(BudgetBlockedApp(), {})
+        return [event async for event in session.stream("news")]
+
+    events = asyncio.run(run())
+    finished = [
+        event
+        for event in events
+        if event.type == RuntimeEventType.TOOL_FINISHED
+    ]
+
+    assert len(finished) == 1
+    assert finished[0].data == {
+        "name": "fetch_https_text",
+        "success": False,
+        "blocked": True,
+        "reason": "tool_reserve_restricted",
+        "count": 4,
+    }
 
 
 def test_agent_session_cancel_without_active_turn_returns_false():

@@ -5,6 +5,14 @@ from typing import Any, AsyncIterator
 
 from langchain_core.messages import HumanMessage, RemoveMessage
 
+_BUDGET_BLOCK_PREFIX = "[ERROR|validation|"
+_BUDGET_BLOCK_REASONS = {
+    "tool_call_limit_exhausted",
+    "https_fetch_limit_exhausted",
+    "tool_unit_budget_exhausted",
+    "tool_reserve_restricted",
+}
+
 
 class RuntimeEventType(str, Enum):
     TURN_STARTED = "turn_started"
@@ -117,13 +125,44 @@ class AgentSession:
                                 {"content": str(content)},
                             ))
                     elif node_name == "tools":
+                        budget_blocks: dict[tuple[str, str], int] = {}
                         for message in messages:
                             name = getattr(message, "name", None)
                             if name:
+                                content = str(
+                                    getattr(message, "content", "") or ""
+                                )
+                                reason = None
+                                if content.startswith(_BUDGET_BLOCK_PREFIX):
+                                    reason = content[
+                                        len(_BUDGET_BLOCK_PREFIX):
+                                    ].split("]", 1)[0]
+                                if reason in _BUDGET_BLOCK_REASONS:
+                                    key = (name, reason)
+                                    budget_blocks[key] = (
+                                        budget_blocks.get(key, 0) + 1
+                                    )
+                                    continue
                                 await queue.put(RuntimeEvent(
                                     RuntimeEventType.TOOL_FINISHED,
-                                    {"name": name},
+                                    {
+                                        "name": name,
+                                        "success": not content.startswith(
+                                            "[ERROR|"
+                                        ),
+                                    },
                                 ))
+                        for (name, reason), count in budget_blocks.items():
+                            await queue.put(RuntimeEvent(
+                                RuntimeEventType.TOOL_FINISHED,
+                                {
+                                    "name": name,
+                                    "success": False,
+                                    "blocked": True,
+                                    "reason": reason,
+                                    "count": count,
+                                },
+                            ))
         except asyncio.CancelledError:
             await self._rollback(existing_ids)
             await queue.put(RuntimeEvent(RuntimeEventType.TURN_CANCELLED))

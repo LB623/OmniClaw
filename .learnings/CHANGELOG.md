@@ -20,3 +20,7 @@
 {"ts":"2026-06-13T20:39:11+08:00","action":"add","type":"learning","id":"LRN-20260613-006","summary":"新对话应通过唯一 thread_id 隔离 checkpoint 并保留线程外状态"}
 {"ts":"2026-06-13T20:43:20+08:00","action":"add","type":"learning","id":"LRN-20260613-007","summary":"长运行监控器应动态跟随当前线程指针并重置界面状态"}
 {"ts":"2026-06-13T20:49:00+08:00","action":"add","type":"learning","id":"LRN-20260613-008","summary":"监控界面必须区分日志监听健康与主程序在线状态"}
+{"ts":"2026-06-15T09:39:43+08:00","action":"add","type":"learning","id":"LRN-20260615-001","summary":"可恢复删除必须同时校验目标路径和回收站写入边界"}
+{"ts":"2026-06-15T10:02:55+08:00","action":"add","type":"learning","id":"LRN-20260615-002","summary":"容器镜像准备应与用户代码执行超时分离"}
+{"ts":"2026-06-15T18:00:00+08:00","action":"add","type":"error","id":"ERR-20260615-001","summary":"沙箱默认权限阻止写入 Git refs，需通过受控权限完成分支创建"}
+{"ts":"2026-06-15T18:00:00+08:00","action":"resolve","type":"error","id":"ERR-20260615-001","summary":"受控权限重试后成功创建发布分支"}

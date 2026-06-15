@@ -4,11 +4,17 @@ import omniclaw.core.skill_loader as skill_loader
 import omniclaw.core.tools.sandbox_tools as sandbox_tools
 
 
-def _write_skill(root, *, manifest=None):
+def _write_skill(
+    root,
+    *,
+    manifest=None,
+    description="sample skill",
+    body="",
+):
     skill_dir = root / "sample"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
-        "name: sample\ndescription: sample skill\n",
+        f"name: sample\ndescription: {description}\n\n{body}",
         encoding="utf-8",
     )
     if manifest is not None:
@@ -68,3 +74,29 @@ def test_legacy_skill_run_is_disabled_by_default(tmp_path, monkeypatch):
 
     assert "自由 command 执行已默认禁用" in result
     assert "command" not in tool.args
+
+
+def test_skill_description_routes_before_help_discloses_full_content(
+    tmp_path,
+    monkeypatch,
+):
+    skills_dir = tmp_path / "skills"
+    description = "用于匹配特定用户请求"
+    body = "只有调用 help 后才应披露的完整操作步骤"
+    _write_skill(
+        skills_dir,
+        description=description,
+        body=body,
+    )
+    monkeypatch.setattr(skill_loader, "SKILLS_DIR", str(skills_dir))
+    loader = skill_loader.LazySkillLoader()
+
+    tool = loader.get_all_tools()[0]
+
+    assert description in tool.description
+    assert body not in tool.description
+
+    help_result = tool.invoke({"mode": "help"})
+
+    assert description in help_result
+    assert body in help_result

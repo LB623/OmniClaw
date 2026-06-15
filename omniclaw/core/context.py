@@ -1,6 +1,12 @@
 import json
 from typing import Annotated, TypedDict
-from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langgraph.graph.message import add_messages
 
 class AgentState(TypedDict):
@@ -24,6 +30,74 @@ def estimate_message_tokens(message: BaseMessage) -> int:
         return len(encoding.encode(content)) + 4
     except Exception:
         return max(1, len(content) // 4) + 4
+
+
+_CONTEXT_TRUNCATION_MARKER = "\n...[内容因上下文预算截断]...\n"
+
+
+def _truncate_message_content(
+    message: BaseMessage,
+    target_chars: int,
+) -> BaseMessage:
+    content = message.content
+    if not isinstance(content, str) or len(content) <= target_chars:
+        return message
+    if target_chars <= len(_CONTEXT_TRUNCATION_MARKER):
+        return message.model_copy(update={"content": ""})
+
+    available = target_chars - len(_CONTEXT_TRUNCATION_MARKER)
+    head_chars = max(1, available * 2 // 3)
+    tail_chars = max(1, available - head_chars)
+    truncated = (
+        content[:head_chars]
+        + _CONTEXT_TRUNCATION_MARKER
+        + content[-tail_chars:]
+    )
+    return message.model_copy(update={"content": truncated})
+
+
+def _compact_selected_messages(
+    messages: list[BaseMessage],
+    max_tokens: int,
+) -> list[BaseMessage]:
+    """仅压缩模型输入副本，保留消息类型和工具调用协议结构。"""
+    compacted = list(messages)
+    for _ in range(32):
+        total_tokens = sum(estimate_message_tokens(message) for message in compacted)
+        if total_tokens <= max_tokens:
+            break
+
+        candidates = [
+            (index, message)
+            for index, message in enumerate(compacted)
+            if not isinstance(message, SystemMessage)
+            and isinstance(message.content, str)
+            and message.content
+        ]
+        if not candidates:
+            break
+
+        def priority(item: tuple[int, BaseMessage]) -> tuple[int, int]:
+            _, message = item
+            type_priority = (
+                3 if isinstance(message, ToolMessage)
+                else 2 if isinstance(message, AIMessage)
+                else 1
+            )
+            return type_priority, estimate_message_tokens(message)
+
+        index, message = max(candidates, key=priority)
+        message_tokens = estimate_message_tokens(message)
+        excess = total_tokens - max_tokens
+        target_tokens = max(4, message_tokens - excess - 1)
+        target_chars = max(
+            0,
+            int(len(message.content) * target_tokens / max(1, message_tokens)),
+        )
+        if target_chars >= len(message.content):
+            target_chars = len(message.content) // 2
+        compacted[index] = _truncate_message_content(message, target_chars)
+    return compacted
 
 
 def trim_context_to_token_budget(
@@ -75,6 +149,7 @@ def trim_context_to_token_budget(
     final = ([first_system] if first_system else []) + [
         message for turn in selected for message in turn
     ]
+    final = _compact_selected_messages(final, max_tokens)
     discarded = [
         message
         for turn in turns[:discarded_turn_count]

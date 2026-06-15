@@ -3,9 +3,16 @@ Tests for single-agent graph creation and structure.
 """
 import os
 from unittest.mock import patch, MagicMock
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from omniclaw.core.execution import ExecutionResult
 
-from omniclaw.core.agent import create_agent_app, build_agent_tools, _validate_unique_tool_names
+from omniclaw.core.agent import (
+    _build_system_prompt,
+    _validate_unique_tool_names,
+    build_agent_tools,
+    create_agent_app,
+)
 from omniclaw.core.context import AgentState
 
 
@@ -128,6 +135,117 @@ class TestCreateAgentApp:
             tool_targets = [e.target for e in edges if e.source == "tools"]
             assert "agent" in tool_targets
 
+    def test_agent_executes_recoverable_single_file_deletion(
+        self,
+        temp_workspace,
+    ):
+        import omniclaw.core.tools.sandbox_tools as sandbox_tools
+
+        office = os.path.join(temp_workspace, "office")
+        sandbox_tools.OFFICE_DIR = office
+        target_path = os.path.join(office, "result.md")
+        with open(target_path, "w", encoding="utf-8") as file:
+            file.write("result")
+
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_llm.invoke.side_effect = [
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "trash_office_path",
+                        "args": {"path": "result.md"},
+                        "id": "trash-1",
+                    }],
+                ),
+                AIMessage(content="`result.md` 已移入可恢复回收站。"),
+            ]
+            mock_provider.return_value = mock_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": [HumanMessage(content="删除 result.md 文件")],
+                "summary": "",
+            })
+
+        tool_messages = [
+            message
+            for message in state["messages"]
+            if isinstance(message, ToolMessage)
+        ]
+        assert len(tool_messages) == 1
+        assert "已移入可恢复回收站" in tool_messages[0].content
+        assert not os.path.exists(target_path)
+        assert os.listdir(os.path.join(office, ".trash"))
+        assert state["messages"][-1].content == (
+            "`result.md` 已移入可恢复回收站。"
+        )
+
+    def test_agent_executes_python_file_with_dedicated_tool(
+        self,
+        temp_workspace,
+    ):
+        import omniclaw.core.tools.sandbox_tools as sandbox_tools
+
+        office = os.path.join(temp_workspace, "office")
+        sandbox_tools.OFFICE_DIR = office
+        with open(
+            os.path.join(office, "demo.py"),
+            "w",
+            encoding="utf-8",
+        ) as file:
+            file.write("print('hello')")
+
+        with (
+            patch("omniclaw.core.agent.get_provider") as mock_provider,
+            patch(
+                "omniclaw.core.tools.sandbox_tools."
+                "DockerPythonExecutionBackend"
+            ) as backend_type,
+        ):
+            backend_type.return_value.execute.return_value = ExecutionResult(
+                backend="docker-python",
+                returncode=0,
+                stdout="hello\n",
+                stderr="",
+            )
+            mock_llm = MagicMock()
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_llm.invoke.side_effect = [
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "run_python_file",
+                        "args": {"filepath": "demo.py"},
+                        "id": "python-1",
+                    }],
+                ),
+                AIMessage(content="脚本真实输出：hello"),
+            ]
+            mock_provider.return_value = mock_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": [HumanMessage(content="执行 demo.py")],
+                "summary": "",
+            })
+
+        tool_messages = [
+            message
+            for message in state["messages"]
+            if isinstance(message, ToolMessage)
+        ]
+        assert len(tool_messages) == 1
+        assert "[STDOUT]\nhello" in tool_messages[0].content
+        assert state["messages"][-1].content == "脚本真实输出：hello"
+
 
 class TestBuildAgentTools:
     def test_default_tools_include_all_categories(self):
@@ -137,6 +255,8 @@ class TestBuildAgentTools:
         # File tools
         assert "execute_office_shell" in tool_names
         assert "write_office_file" in tool_names
+        assert "trash_office_path" in tool_names
+        assert "run_python_file" in tool_names
         assert "read_office_file" in tool_names
         assert "list_office_files" in tool_names
         # Builtin tools
@@ -178,6 +298,64 @@ class TestBuildAgentTools:
         tools2 = build_agent_tools(custom_tools=[])
         assert len(tools1) == len(tools2)
         assert [t.name for t in tools1] == [t.name for t in tools2]
+
+
+class TestBuildSystemPrompt:
+    def test_uses_generic_progressive_skill_disclosure(self):
+        zh_prompt = _build_system_prompt(
+            profile="",
+            summary="",
+            lang="zh",
+        )
+        en_prompt = _build_system_prompt(
+            profile="",
+            summary="",
+            lang="en",
+        )
+
+        assert "【Skill 渐进式披露规则】" in zh_prompt
+        assert "首次使用必须先调用该 Skill 的 help 模式" in zh_prompt
+        assert "【Progressive Skill Disclosure】" in en_prompt
+        assert "call that Skill in help mode before its first use" in en_prompt
+        assert "aihot" not in zh_prompt.lower()
+        assert "aihot" not in en_prompt.lower()
+
+    def test_places_profile_before_context_summary(self):
+        prompt = _build_system_prompt(
+            profile="用户偏好",
+            summary="当前任务",
+            lang="zh",
+        )
+
+        assert prompt.index("【用户画像】") < prompt.index("【上下文摘要】")
+        assert prompt.index("用户偏好") < prompt.index("当前任务")
+
+    def test_uses_environment_language_for_headers(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("OMNICLAW_LANG", "en")
+
+        prompt = _build_system_prompt(
+            profile="Profile",
+            summary="Summary",
+        )
+
+        assert "【User Profile】" in prompt
+        assert "【Context Summary】" in prompt
+        assert "【用户画像】" not in prompt
+        assert "【上下文摘要】" not in prompt
+
+    def test_skips_empty_profile_sentinels(self):
+        for profile in ("暂无记录", "No profile yet"):
+            prompt = _build_system_prompt(
+                profile=profile,
+                summary="当前任务",
+                lang="zh",
+            )
+
+            assert "【用户画像】" not in prompt
+            assert "【上下文摘要】" in prompt
 
 
 class TestValidateUniqueToolNames:

@@ -15,6 +15,7 @@ from omniclaw.core.agent import (
     _is_bulk_delete_request,
     _get_scheduled_task_description,
     _contains_tool_protocol_markup,
+    _tool_budget,
     _tool_budget_state,
 )
 from omniclaw.core.context import AgentState
@@ -286,6 +287,146 @@ class TestToolBudgets:
         assert fetches == 1
         assert urls == {"https://example.com/new"}
 
+    def test_weighted_budget_enters_soft_limit(self, monkeypatch):
+        monkeypatch.setenv("OMNICLAW_TOOL_BUDGET_UNITS", "8")
+        messages = self._tool_history(2, name="fetch_https_text")
+
+        budget = _tool_budget(messages)
+
+        assert budget.consumed_units == 4
+        assert budget.remaining_units == 4
+        assert budget.phase == "soft_limit"
+
+    def test_budget_guard_rejections_do_not_consume_budget(self):
+        messages = [
+            *self._tool_history(2, name="fetch_https_text"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "fetch_https_text",
+                        "args": {"url": f"https://example.com/blocked-{index}"},
+                        "id": f"blocked-{index}",
+                    }
+                    for index in range(4)
+                ],
+            ),
+            *[
+                ToolMessage(
+                    content=(
+                        "[ERROR|validation|tool_reserve_restricted] "
+                        "当前已进入收尾预算。"
+                    ),
+                    tool_call_id=f"blocked-{index}",
+                    name="fetch_https_text",
+                )
+                for index in range(4)
+            ],
+        ]
+
+        budget = _tool_budget(messages)
+
+        assert budget.total_calls == 2
+        assert budget.fetch_count == 2
+        assert budget.consumed_units == 4
+        assert budget.remaining_calls == 3
+        assert budget.remaining_fetches == 1
+        assert budget.remaining_units == 4
+        assert budget.termination_reason == "tool_reserve_restricted"
+
+    def test_previous_turn_budget_block_does_not_poison_new_turn(self):
+        messages = [
+            HumanMessage(content="old request"),
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "fetch_https_text",
+                    "args": {"url": "https://example.com/old"},
+                    "id": "old-blocked",
+                }],
+            ),
+            ToolMessage(
+                content=(
+                    "[ERROR|validation|tool_reserve_restricted] blocked"
+                ),
+                tool_call_id="old-blocked",
+                name="fetch_https_text",
+            ),
+            HumanMessage(content="new request"),
+        ]
+
+        budget = _tool_budget(messages)
+
+        assert budget.total_calls == 0
+        assert budget.consumed_units == 0
+        assert budget.blocked_reason is None
+        assert budget.phase == "normal"
+
+    def test_parallel_budget_rejection_forces_unbound_final_answer(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            finalization_llm = MagicMock()
+            base_llm.bind_tools.side_effect = [
+                finalization_llm,
+                all_tools_llm,
+            ]
+            all_tools_llm.invoke.return_value = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "fetch_https_text",
+                        "args": {"url": f"https://example.com/day-{index}"},
+                        "id": f"day-{index}",
+                    }
+                    for index in range(4)
+                ],
+            )
+            base_llm.invoke.return_value = AIMessage(
+                content="基于两次成功抓取完成回答",
+            )
+            mock_provider.return_value = base_llm
+            existing_messages = [
+                HumanMessage(content="最近 AI 重大新闻"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "get_current_time",
+                        "args": {},
+                        "id": "time-call",
+                    }],
+                ),
+                ToolMessage(
+                    content="2026-06-15T16:00:00+08:00",
+                    tool_call_id="time-call",
+                    name="get_current_time",
+                ),
+                *self._tool_history(2, name="fetch_https_text")[1:],
+            ]
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": existing_messages,
+                "summary": "",
+            })
+
+        blocked = [
+            message
+            for message in state["messages"]
+            if isinstance(message, ToolMessage)
+            and str(message.content).startswith(
+                "[ERROR|validation|tool_reserve_restricted]"
+            )
+        ]
+        assert len(blocked) == 4
+        assert state["messages"][-1].content == "基于两次成功抓取完成回答"
+        all_tools_llm.invoke.assert_called_once()
+        base_llm.invoke.assert_called_once()
+        finalization_llm.invoke.assert_not_called()
+
     def test_total_budget_forces_unbound_final_response(self):
         with patch("omniclaw.core.agent.get_provider") as mock_provider:
             base_llm = MagicMock()
@@ -306,6 +447,47 @@ class TestToolBudgets:
         assert state["messages"][-1].content == "基于已有结果回答"
         base_llm.invoke.assert_called_once()
         all_tools_llm.invoke.assert_not_called()
+        final_messages = base_llm.invoke.call_args.args[0]
+        assert "tool_call_limit_exhausted" in final_messages[-1].content
+        assert "已确认事实" in final_messages[-1].content
+        assert "未确认事项" in final_messages[-1].content
+        assert "当前限制" in final_messages[-1].content
+
+    def test_budget_final_answer_uses_only_current_turn_evidence(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            base_llm.bind_tools.return_value = all_tools_llm
+            base_llm.invoke.return_value = AIMessage(content="当前轮回答")
+            mock_provider.return_value = base_llm
+            messages = [
+                HumanMessage(content="上一轮问题"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "calculator",
+                        "args": {"expression": "1+1"},
+                        "id": "old-call",
+                    }],
+                ),
+                ToolMessage(
+                    content="OLD_EVIDENCE",
+                    tool_call_id="old-call",
+                    name="calculator",
+                ),
+                *self._tool_history(5),
+            ]
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({"messages": messages, "summary": ""})
+
+        assert state["messages"][-1].content == "当前轮回答"
+        final_prompt = base_llm.invoke.call_args.args[0][-1].content
+        assert "OLD_EVIDENCE" not in final_prompt
+        assert "result" in final_prompt
 
     def test_https_budget_disables_all_tools(self):
         with patch("omniclaw.core.agent.get_provider") as mock_provider:
@@ -331,6 +513,87 @@ class TestToolBudgets:
 
         assert state["messages"][-1].content == "使用已有网页结果回答"
         base_llm.invoke.assert_called_once()
+        all_tools_llm.invoke.assert_not_called()
+
+    def test_reserve_phase_uses_only_finalization_tools(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            finalization_llm = MagicMock()
+            base_llm.bind_tools.side_effect = [
+                finalization_llm,
+                all_tools_llm,
+            ]
+            finalization_llm.invoke.return_value = AIMessage(
+                content="完成关键结果验证",
+            )
+            mock_provider.return_value = base_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": self._tool_history(
+                    2,
+                    name="execute_office_shell",
+                ),
+                "summary": "",
+            })
+
+        assert state["messages"][-1].content == "完成关键结果验证"
+        finalization_llm.invoke.assert_called_once()
+        all_tools_llm.invoke.assert_not_called()
+        base_llm.invoke.assert_not_called()
+        prompt = finalization_llm.invoke.call_args.args[0][0].content
+        assert "收尾预算" in prompt
+        assert "不要开始新的探索或写入操作" in prompt
+
+    def test_reserve_phase_blocks_write_even_if_model_requests_it(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            base_llm = MagicMock()
+            all_tools_llm = MagicMock()
+            finalization_llm = MagicMock()
+            base_llm.bind_tools.side_effect = [
+                finalization_llm,
+                all_tools_llm,
+            ]
+            finalization_llm.invoke.return_value = AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "write_office_file",
+                    "args": {
+                        "path": "should-not-write.txt",
+                        "content": "blocked",
+                    },
+                    "id": "blocked-write",
+                }],
+            )
+            base_llm.invoke.return_value = AIMessage(
+                content="基于已有证据结束",
+            )
+            mock_provider.return_value = base_llm
+
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+            state = app.invoke({
+                "messages": self._tool_history(
+                    2,
+                    name="execute_office_shell",
+                ),
+                "summary": "",
+            })
+
+        blocked = next(
+            message
+            for message in state["messages"]
+            if isinstance(message, ToolMessage)
+            and message.tool_call_id == "blocked-write"
+        )
+        assert "tool_reserve_restricted" in blocked.content
+        assert state["messages"][-1].content == "基于已有证据结束"
         all_tools_llm.invoke.assert_not_called()
 
     def test_duplicate_fetch_url_does_not_execute_network(self):
@@ -567,14 +830,21 @@ class TestUnifiedToolRegistration:
 
             create_agent_app(provider_name="openai", model_name="gpt-4o-mini")
 
-            call_args = mock_llm.bind_tools.call_args[0]
-            bound_tool_names = [t.name for t in call_args[0]]
+            bound_tool_sets = [
+                {tool.name for tool in call.args[0]}
+                for call in mock_llm.bind_tools.call_args_list
+            ]
+            bound_tool_names = max(bound_tool_sets, key=len)
+            finalization_tool_names = min(bound_tool_sets, key=len)
 
             assert "execute_office_shell" in bound_tool_names
             assert "read_office_file" in bound_tool_names
             assert "calculator" in bound_tool_names
-            # No worker-specific restrictions
             assert len(bound_tool_names) >= 11
+            assert "read_office_file" in finalization_tool_names
+            assert "calculator" in finalization_tool_names
+            assert "execute_office_shell" not in finalization_tool_names
+            assert "write_office_file" not in finalization_tool_names
 
 
 # ============================================================

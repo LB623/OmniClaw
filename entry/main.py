@@ -54,6 +54,19 @@ def type_line(text: str, delay: float = 0.008):
 def cprint(text="", end="\n"):
     print_formatted_text(ANSI(str(text)), end=end)
 
+
+def _render_markdown(content: str) -> str:
+    """渲染为 prompt_toolkit 可处理的 ANSI，禁用不兼容的 OSC 8 链接。"""
+    md = Markdown(
+        content,
+        code_theme="ansi_dark",
+        hyperlinks=False,
+    )
+    with rich_console.capture() as capture:
+        rich_console.print(Padding(md, (0, 0, 0, 4)))
+    return capture.get()
+
+
 def print_banner(provider: str, model: str):
     clear_screen()
 
@@ -186,10 +199,23 @@ async def async_main():
                             )
                         elif event.type == RuntimeEventType.TOOL_FINISHED:
                             spinner.is_tool_calling = False
-                            cprint(
-                                "  \033[38;5;242m[✓] 🔧 完成调用: "
-                                f"{event.data['name']}\033[0m"
-                            )
+                            if event.data.get("blocked"):
+                                count = event.data.get("count", 1)
+                                suffix = f" ×{count}" if count > 1 else ""
+                                cprint(
+                                    "  \033[38;5;214m[!] 🔒 预算拦截: "
+                                    f"{event.data['name']}{suffix}\033[0m"
+                                )
+                            elif event.data.get("success", True):
+                                cprint(
+                                    "  \033[38;5;242m[✓] 🔧 调用成功: "
+                                    f"{event.data['name']}\033[0m"
+                                )
+                            else:
+                                cprint(
+                                    "  \033[38;5;214m[✗] 🔧 调用失败: "
+                                    f"{event.data['name']}\033[0m"
+                                )
                             cprint("")
                         elif event.type == RuntimeEventType.MESSAGE:
                             spinner.is_spinning = False
@@ -197,10 +223,7 @@ async def async_main():
                             content = event.data["content"].strip()
                             if content:
                                 cprint("  \033[1m✦ OmniClaw\033[0m")
-                                md = Markdown(content, code_theme="ansi_dark")
-                                with rich_console.capture() as capture:
-                                    rich_console.print(Padding(md, (0, 0, 0, 4)))
-                                cprint(capture.get(), end="")
+                                cprint(_render_markdown(content), end="")
                                 cprint("")
                         elif event.type == RuntimeEventType.TURN_CANCELLED:
                             cprint("  \033[38;5;214m[ 已取消当前任务 ]\033[0m")

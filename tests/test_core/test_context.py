@@ -158,3 +158,49 @@ def test_token_budget_preserves_complete_recent_turns(monkeypatch):
         "answer 3",
     ]
     assert len(discarded) == 4
+
+
+def test_oversized_recent_turn_is_compacted_without_breaking_tool_chain(
+    monkeypatch,
+):
+    import omniclaw.core.context as context
+
+    def content_length_tokens(message):
+        content = message.content if isinstance(message.content, str) else ""
+        tool_calls = getattr(message, "tool_calls", None) or []
+        return len(content) + len(str(tool_calls)) + 4
+
+    monkeypatch.setattr(
+        context,
+        "estimate_message_tokens",
+        content_length_tokens,
+    )
+    messages = [
+        HumanMessage(content="问题" * 80),
+        AIMessage(
+            content="分析" * 80,
+            tool_calls=[{
+                "name": "read_office_file",
+                "args": {"path": "report.txt"},
+                "id": "call-1",
+            }],
+        ),
+        ToolMessage(
+            content="结果" * 160,
+            tool_call_id="call-1",
+            name="read_office_file",
+        ),
+    ]
+
+    final, discarded = trim_context_to_token_budget(
+        messages,
+        max_tokens=220,
+        keep_recent_turns=1,
+    )
+
+    assert discarded == []
+    assert sum(content_length_tokens(message) for message in final) <= 220
+    assert [message.type for message in final] == ["human", "ai", "tool"]
+    assert final[1].tool_calls[0]["id"] == "call-1"
+    assert final[2].tool_call_id == "call-1"
+    assert any("上下文预算截断" in message.content for message in final)
