@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Interface-Terminal-24292F?logo=gnometerminal&logoColor=white" alt="Terminal Interface">
   <img src="https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite">
   <img src="https://img.shields.io/badge/Safety-Policy%20Guard-7C3AED" alt="Policy Guard">
-  <img src="https://img.shields.io/badge/Tests-196%20passed-brightgreen" alt="196 tests passed">
+  <img src="https://img.shields.io/badge/Tests-240%20passed-brightgreen" alt="240 tests passed">
 </p>
 
 ## 🎯 项目定位
@@ -42,11 +42,28 @@ OmniClaw 是一个终端原生的本地 AI Agent 运行框架。系统采用标�
 > OmniClaw 仍处于积极开发阶段。默认 Shell 策略优先保证可控性，不支持管道、重定向、
 > 通配符、解释器包装，以及未经审批的删除、覆盖和远程 Git 操作。
 
+## 🔍 白盒化 Agent 运行时
+
+OmniClaw 不试图解释 LLM 的内部推理过程，而是把模型外部的执行行为纳入确定性的本地运行时管理。
+
+模型负责理解任务和选择工具；文件、命令、网络、记忆、上下文、定时任务和审计日志则由可测试的
+本地组件负责执行、约束和记录。
+
+这使系统具备清晰的工程边界：
+
+- **可观测**：每次模型输入、工具调用、工具结果和生命周期事件写入 JSONL 审计日志。
+- **可测试**：Agent 图、工具策略、路径沙盒、上下文裁剪和任务调度都有单元测试覆盖。
+- **可回滚**：取消或异常时回滚当前轮次新增消息，避免污染后续上下文。
+- **可控**：高风险命令、路径越界、SSRF 和工具调用超预算由确定性策略拦截。
+
+简言之，LLM 推理本身仍是黑盒，但 OmniClaw 将 Agent 运行时做成白盒。
+
 ## ✨ 核心能力
 
 | 能力 | 当前实现 |
 | --- | --- |
 | Agent 运行时 | LangGraph 单智能体 `agent <-> tools` 循环 |
+| 白盒治理 | 模型外部行为可观测、可测试、可回滚、可审计 |
 | 本地文件 | 限定在 `workspace/office/`，支持读取、写入、目录浏览和写前备份 |
 | 命令执行 | 静态策略分级，`shell=False`，参数数组执行 |
 | 网络读取 | 仅允许公网 HTTPS 文本，阻断本机、内网和保留地址 |
@@ -68,7 +85,7 @@ OmniClaw 是一个终端原生的本地 AI Agent 运行框架。系统采用标�
 ### 安装
 
 ```bash
-git clone <your-repository-url>
+git clone https://github.com/your-account/OmniClaw.git
 cd OmniClaw
 
 python3 -m venv .venv
@@ -494,7 +511,7 @@ python -m pytest tests/ -q
 当前测试基线：
 
 ```text
-196 passed
+240 passed
 ```
 
 测试覆盖 Agent 图结构、异步运行时、上下文裁剪、Artifact、任务调度、Provider、
@@ -548,7 +565,10 @@ OmniClaw/
 - Docker 执行后端依赖宿主机 Docker daemon，默认仍使用本地受限后端。
 - 进程必须持续运行，定时任务才能按时触发。
 - Web Search 仍处于设计阶段，尚未进入默认工具集。
-- 仓库当前没有 `LICENSE` 文件，公开发布前需要确定并补充许可证。
+
+## 📄 许可证
+
+本项目使用 [MIT License](LICENSE)。
 
 ## 🙏 设计参考
 

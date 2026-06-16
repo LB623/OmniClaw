@@ -13,6 +13,7 @@ build
 dist
 workspace
 logs
+.learnings
 *.sqlite3
 *.sqlite3-*
 .DS_Store
