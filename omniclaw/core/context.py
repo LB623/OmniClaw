@@ -1,5 +1,6 @@
 import json
-from typing import Annotated, TypedDict
+from dataclasses import dataclass
+from typing import TypedDict
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -7,11 +8,30 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langgraph.graph.message import add_messages
 
 class AgentState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
+    messages: list[BaseMessage]
     summary: str
+
+
+@dataclass(frozen=True)
+class ContextEnvelope:
+    total_budget: int
+    configured_history_budget: int
+    system_tokens: int
+    tool_schema_tokens: int
+    output_reserve_tokens: int
+    safety_margin_tokens: int
+    history_budget: int
+
+    @property
+    def fixed_tokens(self) -> int:
+        return (
+            self.system_tokens
+            + self.tool_schema_tokens
+            + self.output_reserve_tokens
+            + self.safety_margin_tokens
+        )
 
 
 def estimate_message_tokens(message: BaseMessage) -> int:
@@ -30,6 +50,76 @@ def estimate_message_tokens(message: BaseMessage) -> int:
         return len(encoding.encode(content)) + 4
     except Exception:
         return max(1, len(content) // 4) + 4
+
+
+def estimate_messages_tokens(messages: list[BaseMessage]) -> int:
+    return sum(estimate_message_tokens(message) for message in messages)
+
+
+def estimate_tool_schema_tokens(tools: list) -> int:
+    """Estimate the request tokens consumed by bound tool definitions."""
+    schemas = []
+    for tool in tools:
+        try:
+            input_schema = tool.get_input_schema().model_json_schema()
+        except Exception:
+            input_schema = {}
+        schemas.append({
+            "name": getattr(tool, "name", ""),
+            "description": getattr(tool, "description", ""),
+            "parameters": input_schema,
+        })
+    if not schemas:
+        return 0
+    return estimate_message_tokens(
+        SystemMessage(content=json.dumps(schemas, ensure_ascii=False, default=str))
+    )
+
+
+def build_context_envelope(
+    *,
+    model_context_window: int,
+    history_budget: int,
+    system_message: SystemMessage,
+    tools: list,
+    output_reserve_tokens: int = 1024,
+    safety_margin_percent: int = 10,
+) -> ContextEnvelope:
+    """Reserve non-history request capacity before selecting conversation turns."""
+    if model_context_window <= 0:
+        raise ValueError("model_context_window 必须大于 0。")
+    if history_budget <= 0:
+        raise ValueError("history_budget 必须大于 0。")
+    if output_reserve_tokens < 0:
+        raise ValueError("output_reserve_tokens 不能小于 0。")
+    if not 0 <= safety_margin_percent < 100:
+        raise ValueError("safety_margin_percent 必须在 0 到 99 之间。")
+
+    system_tokens = estimate_message_tokens(system_message)
+    tool_schema_tokens = estimate_tool_schema_tokens(tools)
+    safety_margin_tokens = model_context_window * safety_margin_percent // 100
+    effective_history_budget = max(
+        1,
+        min(
+            history_budget,
+            (
+                model_context_window
+                - system_tokens
+                - tool_schema_tokens
+                - output_reserve_tokens
+                - safety_margin_tokens
+            ),
+        ),
+    )
+    return ContextEnvelope(
+        total_budget=model_context_window,
+        configured_history_budget=history_budget,
+        system_tokens=system_tokens,
+        tool_schema_tokens=tool_schema_tokens,
+        output_reserve_tokens=output_reserve_tokens,
+        safety_margin_tokens=safety_margin_tokens,
+        history_budget=effective_history_budget,
+    )
 
 
 _CONTEXT_TRUNCATION_MARKER = "\n...[内容因上下文预算截断]...\n"

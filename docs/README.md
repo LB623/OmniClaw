@@ -13,7 +13,7 @@
 
 ## 实施计划
 
-- [流式输出实施计划](plans/streaming-output-plan.md)
+- [历史流式输出实施计划（旧 LangGraph 架构）](plans/streaming-output-plan.md)
 - [Supervisor-Worker 改造计划](plans/supervisor-worker-plan.md)
 - [单 Agent 架构改造计划](plans/single-agent-refactor-plan.md)
 - [Bocha Web Search 接入计划](plans/web-search-bocha-plan.md)
@@ -30,6 +30,12 @@
 - [P0 运行时加固实施报告](reports/p0-runtime-hardening-20260612.md)：SQLite 动态调度、Provider、计算器、日志和文件写入加固。
 - [P1 运行时架构改造实施报告](reports/p1-runtime-architecture-20260612.md)：执行后端、Skill 清单、异步取消、Token Budget 和 Artifact。
 - [工具预算运行时修复报告（2026-06-15）](reports/tool-budget-runtime-fix-20260615.md)：实际执行计费、预算拦截收尾、当前轮证据隔离和终端合并提示。
+- [运行时指标评测报告（2026-06-16）](reports/runtime-metrics-eval-20260616.md)：上下文压缩、工具预算和协议泄漏检测的确定性指标。
+- [手写 Agent Loop 重构报告（2026-06-16）](reports/manual-agent-loop-refactor-20260616.md)：移除 LangGraph 图执行、ToolNode 和 checkpoint 依赖，改为项目内显式 loop 与 SQLite state store。
+- [全链流式输出实施报告（2026-06-22）](reports/full-chain-streaming-20260622.md)：模型 chunk、手写 loop、类型化事件与 Rich Live 终端渲染。
+- [可恢复上下文归档与预算包络实施报告（2026-06-22）](reports/context-envelope-archive-20260622.md)：模型窗口硬包络、压缩观测、归档后移除与恢复验证。
+- [近 1M 上下文压力评测（2026-06-22）](reports/near-window-context-eval-20260622.md)：700K–1.1M 本地压力样本与两次真实 DeepSeek API 验证。
+- [长上下文任务成功率评测（2026-06-29）](reports/long-context-task-success-eval-20260629.md)：700K–1.1M 固定任务样本，验证历史事实召回、工具结果复用、跨轮约束保持和长期画像遵循。
 
 ## 故障复盘
 

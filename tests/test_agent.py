@@ -14,11 +14,101 @@ from omniclaw.core.agent import (
     create_agent_app,
 )
 from omniclaw.core.context import AgentState
+from omniclaw.core.context import ContextEnvelope
+from omniclaw.core.context_archive import ContextArchiveStore
 
 
 class TestCreateAgentApp:
+    def test_runtime_config_forwards_context_token_budget(self):
+        with (
+            patch("omniclaw.core.agent.get_provider") as mock_provider,
+            patch("omniclaw.core.agent.prepare_context") as mock_prepare,
+        ):
+            mock_llm = MagicMock()
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_llm.invoke.return_value = AIMessage(content="ok")
+            mock_provider.return_value = mock_llm
+            mock_prepare.return_value = (
+                [HumanMessage(content="hello")],
+                [],
+                "",
+                {},
+                None,
+                ContextEnvelope(
+                    total_budget=32000,
+                    configured_history_budget=32000,
+                    system_tokens=100,
+                    tool_schema_tokens=100,
+                    output_reserve_tokens=1024,
+                    safety_margin_tokens=3200,
+                    history_budget=27576,
+                ),
+            )
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+
+            app._agent_step(
+                {"messages": [HumanMessage(content="hello")], "summary": ""},
+                {"configurable": {"context_token_budget": 32000}},
+            )
+
+        mock_prepare.assert_called_once()
+        assert mock_prepare.call_args.args[1] == 32000
+        assert mock_prepare.call_args.kwargs["tools"]
+
+    def test_discarded_turns_are_archived_before_removal(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        db_path = str(tmp_path / "state.sqlite3")
+        monkeypatch.setattr("omniclaw.core.agent.DB_PATH", db_path)
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_llm.invoke.side_effect = [
+                AIMessage(content='{"goal":"continue"}'),
+                AIMessage(content="done"),
+            ]
+            mock_provider.return_value = mock_llm
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+
+            result = app.invoke(
+                {"messages": [
+                    HumanMessage(content="q1"),
+                    AIMessage(content="a1"),
+                    HumanMessage(content="q2"),
+                    AIMessage(content="a2"),
+                    HumanMessage(content="q3"),
+                ]},
+                {
+                    "configurable": {
+                        "thread_id": "archive-test",
+                        "context_token_budget": 20,
+                    }
+                },
+            )
+
+        assert [message.content for message in result["messages"]] == [
+            "q2",
+            "a2",
+            "q3",
+            "done",
+        ]
+        segments = ContextArchiveStore(db_path).list_segments("archive-test")
+        assert len(segments) == 1
+        assert [message.content for message in segments[0].messages] == [
+            "q1",
+            "a1",
+        ]
+
     def test_returns_compiled_graph(self):
-        """create_agent_app should return a compiled LangGraph app."""
+        """create_agent_app should return an executable manual agent app."""
         with patch("omniclaw.core.agent.get_provider") as mock_provider:
             mock_llm = MagicMock()
             mock_llm.bind_tools.return_value = mock_llm
@@ -76,18 +166,15 @@ class TestCreateAgentApp:
             assert "calculator" in bound_tool_names
 
     def test_accepts_checkpointer(self):
-        from langgraph.checkpoint.memory import InMemorySaver
-
         with patch("omniclaw.core.agent.get_provider") as mock_provider:
             mock_llm = MagicMock()
             mock_llm.bind_tools.return_value = mock_llm
             mock_provider.return_value = mock_llm
 
-            checkpointer = InMemorySaver()
             app = create_agent_app(
                 provider_name="openai",
                 model_name="gpt-4o-mini",
-                checkpointer=checkpointer,
+                checkpointer=object(),
             )
             assert app is not None
 

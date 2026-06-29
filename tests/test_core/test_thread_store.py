@@ -1,16 +1,10 @@
-import asyncio
 import os
-from typing import TypedDict
 
 import pytest
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langgraph.graph import END, START, StateGraph
+from langchain_core.messages import HumanMessage
 
 from omniclaw.core import thread_store
-
-
-class _CheckpointState(TypedDict):
-    value: str
+from omniclaw.core.agent import _SqliteAgentStateStore
 
 
 @pytest.fixture
@@ -53,34 +47,20 @@ def test_save_current_thread_id_rejects_unsafe_value(
     assert not os.path.exists(isolated_thread_store)
 
 
-def test_new_thread_id_has_empty_checkpoint_state(
+def test_new_thread_id_has_empty_manual_loop_state(
     isolated_thread_store,
     tmp_path,
 ):
-    async def run():
-        database_path = tmp_path / "state.sqlite3"
-        async with AsyncSqliteSaver.from_conn_string(
-            str(database_path)
-        ) as checkpointer:
-            builder = StateGraph(_CheckpointState)
-            builder.add_node("save", lambda state: {"value": state["value"]})
-            builder.add_edge(START, "save")
-            builder.add_edge("save", END)
-            graph = builder.compile(checkpointer=checkpointer)
+    state_store = _SqliteAgentStateStore(str(tmp_path / "state.sqlite3"))
+    state_store.save(
+        "existing-thread",
+        {"messages": [HumanMessage(content="stored")], "summary": "old"},
+    )
 
-            old_config = {
-                "configurable": {"thread_id": "existing-thread"}
-            }
-            await graph.ainvoke({"value": "stored"}, old_config)
+    new_thread_id = thread_store.create_new_thread_id()
 
-            new_thread_id = thread_store.create_new_thread_id()
-            new_config = {
-                "configurable": {"thread_id": new_thread_id}
-            }
-
-            old_state = await graph.aget_state(old_config)
-            new_state = await graph.aget_state(new_config)
-            assert old_state.values == {"value": "stored"}
-            assert new_state.values == {}
-
-    asyncio.run(run())
+    old_state = state_store.load("existing-thread")
+    new_state = state_store.load(new_thread_id)
+    assert old_state["summary"] == "old"
+    assert old_state["messages"][0].content == "stored"
+    assert new_state == {"messages": [], "summary": ""}

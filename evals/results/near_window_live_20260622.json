@@ -1,0 +1,51 @@
+{
+  "metadata": {
+    "name": "OmniClaw live API near-window smoke eval",
+    "provider": "deepseek",
+    "model": "deepseek-v4-flash",
+    "api_calls": 2,
+    "model_context_window": 1000000,
+    "history_token_budget": 800000,
+    "max_output_tokens": 128
+  },
+  "deterministic_near_window_metrics": {
+    "samples": 4,
+    "fixed_request_tokens": 157549,
+    "trigger_correct_rate_pct": 100.0,
+    "history_budget_compliance_rate_pct": 100.0,
+    "model_window_compliance_rate_pct": 100.0,
+    "tool_chain_integrity_rate_pct": 100.0
+  },
+  "live_api": {
+    "successful_calls": 2,
+    "failed_calls": 0,
+    "success_rate_pct": 100.0,
+    "acceptance_rate_pct": 100.0,
+    "protocol_clean_rate_pct": 100.0,
+    "canary_recall_rate_pct": 100.0
+  },
+  "results": [
+    {
+      "case": 2,
+      "target_raw_tokens": 850000,
+      "estimated_input_tokens": 744276,
+      "actual_input_tokens": 744236,
+      "accepted": true,
+      "protocol_clean": true,
+      "canary": "NW-1-7",
+      "canary_recalled": true,
+      "latency_ms": 16830.65
+    },
+    {
+      "case": 3,
+      "target_raw_tokens": 950000,
+      "estimated_input_tokens": 712985,
+      "actual_input_tokens": 712955,
+      "accepted": true,
+      "protocol_clean": true,
+      "canary": "NW-2-7",
+      "canary_recalled": true,
+      "latency_ms": 14660.12
+    }
+  ]
+}

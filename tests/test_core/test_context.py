@@ -10,6 +10,7 @@ from langchain_core.messages import (
 
 from omniclaw.core.context import (
     AgentState,
+    build_context_envelope,
     trim_context_messages,
     trim_context_to_token_budget,
 )
@@ -204,3 +205,34 @@ def test_oversized_recent_turn_is_compacted_without_breaking_tool_chain(
     assert final[1].tool_calls[0]["id"] == "call-1"
     assert final[2].tool_call_id == "call-1"
     assert any("上下文预算截断" in message.content for message in final)
+
+
+def test_context_envelope_reserves_fixed_request_costs(monkeypatch):
+    import omniclaw.core.context as context
+
+    monkeypatch.setattr(
+        context,
+        "estimate_message_tokens",
+        lambda message: len(str(message.content)),
+    )
+    monkeypatch.setattr(
+        context,
+        "estimate_tool_schema_tokens",
+        lambda tools: 100,
+    )
+
+    envelope = build_context_envelope(
+        model_context_window=1000,
+        history_budget=800,
+        system_message=SystemMessage(content="s" * 50),
+        tools=[object()],
+        output_reserve_tokens=100,
+        safety_margin_percent=10,
+    )
+
+    assert envelope.system_tokens == 50
+    assert envelope.configured_history_budget == 800
+    assert envelope.tool_schema_tokens == 100
+    assert envelope.output_reserve_tokens == 100
+    assert envelope.safety_margin_tokens == 100
+    assert envelope.history_budget == 650

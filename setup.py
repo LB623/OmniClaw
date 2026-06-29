@@ -13,7 +13,7 @@ def parse_requirements(filename):
 setup(
     name="omniclaw",
     version="1.0.0",
-    description="Local single-agent AI workbench powered by LangGraph.",
+    description="Local single-agent AI workbench powered by a manual agent loop.",
     long_description=open("README.md", "r", encoding="utf-8").read(),
     long_description_content_type="text/markdown",
     packages=find_packages(),

@@ -2,12 +2,14 @@
 
 ## 概述
 
-OmniClaw 是一个基于 LangGraph 的单 Agent AI 工作台。采用标准 `agent ↔ tools` 循环架构，由唯一 LLM Agent 负责理解请求、选择工具、执行多步任务和生成最终回复。
+OmniClaw 是一个手写 Agent Loop 驱动的单 Agent AI 工作台。系统保留 LangChain
+message/tool/provider 抽象，但不再依赖 LangGraph 图执行、`ToolNode` 或 LangGraph
+checkpoint；唯一 LLM Agent 负责理解请求、选择工具、执行多步任务和生成最终回复。
 
 > 历史：v2 版本曾采用 Supervisor-Worker 多智能体架构。2026-06 经过评估后回归单 Agent 架构，
 > 原因详见 [single-agent-refactor-plan.md](../plans/single-agent-refactor-plan.md)。
 
-## 当前架构 (v3 — Single Agent Tool Loop)
+## 当前架构 (v4 — Manual Single Agent Tool Loop)
 
 ### 图拓扑
 
@@ -15,19 +17,19 @@ OmniClaw 是一个基于 LangGraph 的单 Agent AI 工作台。采用标准 `age
               +------------------+
               |                  |
               v                  |
-START ----> agent ----tool----> tools
+USER ----> agent ----tool----> tools
               |
-              +----no tool----> END
+              +----no tool----> FINAL
 ```
 
-- 2 个节点：`agent`、`tools`
-- 1 条条件边：`agent` → `tools`（有 tool_calls）或 `END`（无 tool_calls）
-- 1 条回环边：`tools` → `agent`
-- 使用 LangGraph `ToolNode` + `tools_condition` 标准模式
+- 2 个确定性阶段：`agent_step`、`tool_step`
+- 1 条条件分支：`agent_step` 有 `tool_calls` 时进入 `tool_step`，否则结束本轮
+- 1 条回环：`tool_step` 追加 `ToolMessage` 后回到 `agent_step`
+- 循环、状态合并、事件输出和持久化由 `ManualAgentApp` 显式控制
 
 ### Agent 节点
 
-`agent_node` 是系统中唯一使用 LLM 进行推理的节点，负责：
+`agent_step` 是系统中唯一使用 LLM 进行推理的阶段，负责：
 
 1. **内部事件处理**：定时任务到期提醒通过 metadata 识别，直接输出不调用模型
 2. **安全前置拒绝**：批量删除工作区请求在模型调用前被阻断
@@ -35,17 +37,17 @@ START ----> agent ----tool----> tools
 4. **用户画像注入**：从 `memory/user_profile.md` 加载上下文
 5. **System Prompt 构建**：统一的 AGENT_SYSTEM_PROMPT，覆盖所有工具使用规则和安全约束
 6. **模型调用**：同步 `invoke` 与异步 `ainvoke` 双入口；异步入口带超时并可取消
-7. **结果路由**：工具调用 → ToolNode 执行 → 回到 agent；文本回复 → END
+7. **结果路由**：工具调用 → ToolExecutor 执行 → 回到 agent；文本回复 → 结束本轮
 
 ### AgentState
 
 ```python
 class AgentState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]  # LangGraph reducer
-    summary: str                                           # 压缩的上下文摘要
+    messages: list[BaseMessage]  # 手写 loop 追加、删除和持久化
+    summary: str                 # 压缩的上下文摘要
 ```
 
-`add_messages` reducer 自动追加消息并按 ID 去重。`summary` 在上下文触发修剪阈值时更新。
+`ManualAgentApp` 负责合并新消息和 `RemoveMessage`，`summary` 在上下文触发修剪阈值时更新。
 
 ### 统一工具注册
 
@@ -82,10 +84,12 @@ class AgentState(TypedDict):
 
 - 消息按 "轮次" 分组（一个 `HumanMessage` 到下一个 `HumanMessage`），tool call/result 在轮次内被整体保留
 - 使用 `OMNICLAW_CONTEXT_TOKEN_BUDGET` 控制发送给模型的历史预算，默认 12,000 Token
+- 使用 `OMNICLAW_MODEL_CONTEXT_WINDOW` 表示模型完整窗口；历史预算会受系统提示词、工具 schema、输出预留和安全余量共同约束
 - 从最新轮次向前保留，达到预算时丢弃最旧的完整轮次，不拆散工具调用链
 - 如果最新完整轮次本身仍超过预算，仅压缩发送给模型的消息副本；消息类型、tool call ID 和 tool result 关联保持不变
-- 丢弃的消息通过 LLM 摘要压缩为 <150 字的 `summary` 存储
-- 旧消息通过 `RemoveMessage` 从 LangGraph 状态中物理删除
+- 丢弃的消息通过 LLM 生成不超过 1,200 字符的结构化 `summary`
+- 旧消息先写入同一 SQLite 的 `context_archive_segments` 归档表并记录 SHA256；归档成功后才通过 `RemoveMessage` 从活动 state 中移除
+- 归档段可以按 `segment_id` 完整恢复；当前阶段尚未启用自动召回、Snip 和 Autocompact
 - 超过阈值的工具结果完整写入 `workspace/artifacts/`，模型上下文只保留预览和 Artifact 路径
 
 ### 工具预算治理
@@ -126,7 +130,7 @@ class AgentState(TypedDict):
 
 ### 持久化与日志
 
-- **SQLite Checkpointing**：通过 `langgraph-checkpoint-sqlite` + `AsyncSqliteSaver` 持久化 LangGraph 状态
+- **SQLite State Store**：`ManualAgentApp` 使用 `state.sqlite3.manual` 按 `thread_id` 持久化 `messages` 与 `summary`
 - **JSONL 审计日志**：单例 + 后台守护线程，记录 `llm_input`、`tool_call`、`tool_result`、`ai_message`、`system_action`
 - **Scheduled Task Store**：独立 `tasks.sqlite3` 使用事务保存任务，并对到期时间建立索引
 - **Heartbeat**：`pacemaker_loop` 查询最近任务并动态等待到精确截止时间；任务增删改通过线程安全 `asyncio.Event` 立即唤醒调度器重新计算，不使用固定频率轮询
@@ -135,13 +139,13 @@ class AgentState(TypedDict):
 
 - 基于 `prompt_toolkit` 的异步 REPL
 - 用户输入 → `asyncio.Queue` → agent worker → `AgentSession.stream()`
-- `AgentSession` 将 LangGraph 更新转换为类型化运行时事件，并负责异常回滚
+- `AgentSession` 将手写 loop 更新转换为类型化运行时事件，并负责异常回滚
 - `/cancel` 可取消当前异步模型或工具节点，不终止后续 worker
 - `/new` 生成并持久化新的 `thread_id`，获得空白消息与摘要状态；用户画像、文件和定时任务继续共享
 - Monitor 轮询当前线程指针；线程变化后清空旧面板状态并跟随新线程 JSONL 日志
 - 主程序写入 `runtime_started` / `runtime_stopped` 生命周期事件及 PID 状态文件；Monitor 通过 PID 存活性校验，将日志可读状态与主程序在线状态分开展示
-- `recursion_limit=30` 作为图级工具循环保护
-- LLM 与工具节点分别受独立超时配置约束
+- `recursion_limit=30` 作为工具循环保护
+- LLM 与工具执行阶段分别受独立超时配置约束
 
 ---
 
@@ -149,7 +153,7 @@ class AgentState(TypedDict):
 
 - **单 Agent 而非多 Agent**：当前任务不需要多个 Agent 并行或协商，多 Agent 路由调用带来额外延迟和 Token 消耗而无实际收益
 - **确定性安全边界**：安全判断位于工具执行边界，不下放给 LLM
-- **LangGraph 标准循环**：使用 `agent ↔ tools` 模式，状态管理与流式输出由 LangGraph 处理
+- **手写运行时循环**：使用 `agent ↔ tools` 模式，但状态管理、流式事件、预算拦截和工具执行前控制均由项目代码显式实现
 - **统一工具注册**：新工具接入只需一次注册，无需同步修改 Worker 分组、提示词和路由
 - **完整消息保留**：工具调用和结果在轮次内整体保留，上下文压缩时统一修剪
 - **Python 3.11+**：现代类型提示和性能改进

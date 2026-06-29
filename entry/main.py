@@ -1,22 +1,25 @@
 import os
+import random
+import signal
 import sys
 import time
 import asyncio
-import random
+from contextlib import asynccontextmanager
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from prompt_toolkit import PromptSession, print_formatted_text
-from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.formatted_text import ANSI
 from prompt_toolkit.styles import Style
-from prompt_toolkit.application import get_app
+from prompt_toolkit.application import in_terminal
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.completion import Completer, Completion
 
 from rich.console import Console
+from rich.console import Group
+from rich.live import Live
 from rich.markdown import Markdown
 from rich.padding import Padding
+from rich.text import Text
 from rich.theme import Theme
 
 rich_theme = Theme({
@@ -25,9 +28,210 @@ rich_theme = Theme({
 })
 rich_console = Console(theme=rich_theme, force_terminal=True, color_system="truecolor")
 
+
+_ACTION_WORDS = (
+    "Thinking...",
+    "Working...",
+    "Beep boop...",
+    "Eating bugs...",
+    "Charging battery...",
+    "Brewing coffee...",
+    "Blinking lights...",
+    "Polishing pixels...",
+    "Scanning matrix...",
+    "Warming up circuits...",
+    "Syncing data...",
+    "Pinging server...",
+)
+_SPINNER_FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
+
+
+@asynccontextmanager
+async def _cancel_current_turn_on_sigint(cancel_turn):
+    """Map Ctrl+C to turn cancellation while Rich owns the terminal."""
+    loop = asyncio.get_running_loop()
+    previous_handler = signal.getsignal(signal.SIGINT)
+    installed = False
+
+    def request_cancel() -> None:
+        loop.create_task(cancel_turn())
+
+    try:
+        loop.add_signal_handler(signal.SIGINT, request_cancel)
+        installed = True
+    except (NotImplementedError, RuntimeError, ValueError):
+        pass
+    try:
+        yield
+    finally:
+        if installed:
+            loop.remove_signal_handler(signal.SIGINT)
+            signal.signal(signal.SIGINT, previous_handler)
+
+
+class _BusyIndicator:
+    def __init__(self, view):
+        self.view = view
+
+    def __rich__(self):
+        elapsed, message = self.view.busy_status()
+        frame = _SPINNER_FRAMES[int(elapsed * 12) % len(_SPINNER_FRAMES)]
+        return Text.assemble(
+            (frame, "dim"),
+            (f" {message}", "dim"),
+            (f" [{elapsed:.1f}s]", "bright_blue"),
+        )
+
+
+class _StreamingTurnView:
+    """Build one persistent Rich transcript from runtime stream events."""
+
+    def __init__(self, *, clock=time.monotonic, shuffle=random.shuffle):
+        self.blocks: list[dict[str, str | bool]] = []
+        self.current_message_index: int | None = None
+        self.clock = clock
+        self.started_at = clock()
+        self.action_words = list(_ACTION_WORDS)
+        shuffle(self.action_words)
+        self.busy = True
+
+    def busy_status(self) -> tuple[float, str]:
+        elapsed = max(0.0, self.clock() - self.started_at)
+        running_tool = next(
+            (
+                str(block["name"])
+                for block in reversed(self.blocks)
+                if block.get("kind") == "tool"
+                and block.get("status") == "running"
+            ),
+            None,
+        )
+        if running_tool is not None:
+            return elapsed, f"Executing Tool: {running_tool}..."
+        index = int(elapsed) % len(self.action_words)
+        return elapsed, self.action_words[index]
+
+    def apply(self, event) -> None:
+        if event.type == RuntimeEventType.MESSAGE_STARTED:
+            self.blocks.append({"kind": "message", "content": ""})
+            self.current_message_index = len(self.blocks) - 1
+            self.busy = False
+        elif event.type == RuntimeEventType.MESSAGE_DELTA:
+            if self.current_message_index is None:
+                self.blocks.append({"kind": "message", "content": ""})
+                self.current_message_index = len(self.blocks) - 1
+            block = self.blocks[self.current_message_index]
+            block["content"] = str(block["content"]) + event.data["content"]
+            self.busy = False
+        elif event.type == RuntimeEventType.MESSAGE_RESET:
+            if self.current_message_index is not None:
+                self.blocks[self.current_message_index]["content"] = ""
+        elif event.type == RuntimeEventType.MESSAGE_FINISHED:
+            self.current_message_index = None
+        elif event.type == RuntimeEventType.MESSAGE:
+            self.blocks.append({
+                "kind": "message",
+                "content": event.data["content"],
+            })
+            self.current_message_index = None
+            self.busy = False
+        elif event.type == RuntimeEventType.TOOL_STARTED:
+            self.blocks.append({
+                "kind": "tool",
+                "name": event.data["name"],
+                "status": "running",
+                "blocked": False,
+            })
+            self.busy = True
+        elif event.type == RuntimeEventType.TOOL_FINISHED:
+            index = next(
+                (
+                    block_index
+                    for block_index, block in enumerate(self.blocks)
+                    if block.get("kind") == "tool"
+                    and block.get("name") == event.data["name"]
+                    and block.get("status") == "running"
+                ),
+                None,
+            )
+            if index is None:
+                self.blocks.append({
+                    "kind": "tool",
+                    "name": event.data["name"],
+                    "status": "running",
+                    "blocked": False,
+                })
+                index = len(self.blocks) - 1
+            block = self.blocks[index]
+            block["status"] = (
+                "blocked"
+                if event.data.get("blocked")
+                else "success"
+                if event.data.get("success", True)
+                else "failed"
+            )
+            block["count"] = str(event.data.get("count", 1))
+            self.busy = True
+        elif event.type == RuntimeEventType.TURN_CANCELLED:
+            self.blocks.append({"kind": "notice", "content": "已取消当前任务"})
+            self.busy = False
+        elif event.type == RuntimeEventType.ERROR:
+            self.blocks.append({
+                "kind": "error",
+                "content": event.data["error"],
+            })
+            self.busy = False
+        elif event.type == RuntimeEventType.TURN_FINISHED:
+            self.busy = False
+
+    def renderable(self):
+        renderables = [Padding(Text("✦ OmniClaw", style="bold"), (0, 0, 0, 2))]
+        for block in self.blocks:
+            kind = block["kind"]
+            if kind == "message":
+                content = str(block.get("content", ""))
+                if content:
+                    renderables.append(Padding(
+                        Markdown(content, code_theme="ansi_dark", hyperlinks=False),
+                        (0, 0, 0, 4),
+                    ))
+            elif kind == "tool":
+                name = str(block["name"])
+                status = block["status"]
+                if status == "running":
+                    text = Text(f"🔧 正在调用: {name}", style="dim")
+                elif status == "blocked":
+                    count = int(str(block.get("count", "1")))
+                    suffix = f" ×{count}" if count > 1 else ""
+                    text = Text(f"🔒 预算拦截: {name}{suffix}", style="yellow")
+                elif status == "success":
+                    text = Text(f"✓ 调用成功: {name}", style="dim")
+                else:
+                    text = Text(f"✗ 调用失败: {name}", style="yellow")
+                renderables.append(Padding(text, (0, 0, 0, 4)))
+            elif kind == "notice":
+                renderables.append(Padding(
+                    Text(f"[ {block['content']} ]", style="yellow"),
+                    (0, 0, 0, 4),
+                ))
+            elif kind == "error":
+                renderables.append(Padding(
+                    Text(f"[ 引擎异常: {block['content']} ]", style="red"),
+                    (0, 0, 0, 4),
+                ))
+        if self.busy:
+            renderables.append(Padding(
+                _BusyIndicator(self),
+                (0, 0, 0, 4),
+            ))
+        return Group(*renderables)
+
 from omniclaw.core.agent import create_agent_app
-from omniclaw.core.config import DB_PATH
-from omniclaw.core.config import ensure_workspace
+from omniclaw.core.config import (
+    ensure_workspace,
+    load_context_token_budget,
+    parse_context_token_budget,
+)
 from omniclaw.core.bus import task_queue
 from omniclaw.core.heartbeat import pacemaker_loop
 from omniclaw.core.logger import audit_logger
@@ -41,6 +245,14 @@ from omniclaw.core.thread_store import (
     create_new_thread_id,
     load_current_thread_id,
 )
+
+
+class _ManualLoopContext:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
 
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
@@ -110,39 +322,18 @@ async def async_main():
 
     print_banner(current_provider, current_model)
 
-    async with AsyncSqliteSaver.from_conn_string(DB_PATH) as memory:
-        app = create_agent_app(provider_name=current_provider, model_name=current_model, checkpointer=memory)
-
-        class SpinnerState:
-            action_words = [
-                "Thinking...",
-                "Working...",
-                "Beep boop...",
-                "Eating bugs...",
-                "Charging battery...",
-                "Brewing coffee...",
-                "Blinking lights...",
-                "Polishing pixels...",
-                "Scanning matrix...",
-                "Warming up circuits...",
-                "Syncing data...",
-                "Pinging server..."
-            ]
-            current_words = []
-            is_spinning = False
-            start_time = 0
-            frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
-            is_tool_calling = False
-            tool_msg = ""
-
-        spinner = SpinnerState()
-        redraw_event = asyncio.Event()
+    async with _ManualLoopContext():
+        app = create_agent_app(provider_name=current_provider, model_name=current_model)
 
         # 持久化当前线程指针；新线程使用唯一 ID 隔离 checkpoint 对话状态。
         default_thread_id = os.getenv("OMNICLAW_THREAD_ID", DEFAULT_THREAD_ID)
         thread_id = load_current_thread_id(default_thread_id)
+        startup_context_token_budget = load_context_token_budget()
         config = {
-            "configurable": {"thread_id": thread_id},
+            "configurable": {
+                "thread_id": thread_id,
+                "context_token_budget": startup_context_token_budget,
+            },
             "recursion_limit": 30,
         }
         agent_session = AgentSession(app, config)
@@ -152,23 +343,6 @@ async def async_main():
             thread_id=thread_id,
             event="runtime_started",
         )
-
-
-        def get_bottom_toolbar():
-            if not spinner.is_spinning:
-                return ANSI("")
-
-            elapsed = time.time() - spinner.start_time
-            if spinner.is_tool_calling:
-                display_msg = spinner.tool_msg
-            else:
-                idx_word = int(elapsed) % len(spinner.current_words)
-                display_msg = f"{spinner.current_words[idx_word]}"
-
-            idx_frame = int(elapsed * 12) % len(spinner.frames)
-            frame = spinner.frames[idx_frame]
-
-            return ANSI(f"  \033[38;5;250m{frame} {display_msg}\033[0m \033[38;5;75m[{elapsed:.1f}s]\033[0m")
 
         prompt_message = ANSI("  \033[38;5;75m❯\033[0m ")
         placeholder_text = ANSI("\033[3m\033[38;5;242minput...\033[0m")
@@ -182,65 +356,29 @@ async def async_main():
                     task_queue.task_done()
                     break
 
-                spinner.current_words = spinner.action_words.copy()
-                random.shuffle(spinner.current_words)
-
-                spinner.start_time = time.time()
-                spinner.is_spinning = True
-                spinner.is_tool_calling = False
-                redraw_event.set()
-
                 try:
-                    async for event in agent_session.stream(user_input):
-                        if event.type == RuntimeEventType.TOOL_STARTED:
-                            spinner.is_tool_calling = True
-                            spinner.tool_msg = (
-                                f"Executing Tool: {event.data['name']}..."
-                            )
-                        elif event.type == RuntimeEventType.TOOL_FINISHED:
-                            spinner.is_tool_calling = False
-                            if event.data.get("blocked"):
-                                count = event.data.get("count", 1)
-                                suffix = f" ×{count}" if count > 1 else ""
-                                cprint(
-                                    "  \033[38;5;214m[!] 🔒 预算拦截: "
-                                    f"{event.data['name']}{suffix}\033[0m"
-                                )
-                            elif event.data.get("success", True):
-                                cprint(
-                                    "  \033[38;5;242m[✓] 🔧 调用成功: "
-                                    f"{event.data['name']}\033[0m"
-                                )
-                            else:
-                                cprint(
-                                    "  \033[38;5;214m[✗] 🔧 调用失败: "
-                                    f"{event.data['name']}\033[0m"
-                                )
-                            cprint("")
-                        elif event.type == RuntimeEventType.MESSAGE:
-                            spinner.is_spinning = False
-                            redraw_event.clear()
-                            content = event.data["content"].strip()
-                            if content:
-                                cprint("  \033[1m✦ OmniClaw\033[0m")
-                                cprint(_render_markdown(content), end="")
-                                cprint("")
-                        elif event.type == RuntimeEventType.TURN_CANCELLED:
-                            cprint("  \033[38;5;214m[ 已取消当前任务 ]\033[0m")
-                        elif event.type == RuntimeEventType.ERROR:
-                            cprint(
-                                "  \033[31m[ ⚠️ 引擎异常 : "
-                                f"{event.data['error']} ]\033[0m"
-                            )
+                    view = _StreamingTurnView()
+                    async with _cancel_current_turn_on_sigint(
+                        agent_session.cancel
+                    ):
+                        async with in_terminal():
+                            with Live(
+                                view.renderable(),
+                                console=rich_console,
+                                refresh_per_second=20,
+                                transient=False,
+                                vertical_overflow="visible",
+                            ) as live:
+                                async for event in agent_session.stream(user_input):
+                                    view.apply(event)
+                                    live.update(view.renderable(), refresh=False)
+                                live.refresh()
                 except Exception as exc:
-                    cprint(
-                        "  \033[31m[ ⚠️ 会话异常 : "
-                        f"{exc} ]\033[0m"
-                    )
-
-                spinner.is_spinning = False
-                redraw_event.clear()
-                cprint()
+                    async with in_terminal():
+                        cprint(
+                            "  \033[31m[ ⚠️ 会话异常 : "
+                            f"{exc} ]\033[0m"
+                        )
                 worker_busy.clear()
                 task_queue.task_done()
 
@@ -286,6 +424,7 @@ async def async_main():
                         '/clear': '清空屏幕 (保留上下文)',
                         '/cancel': '取消当前正在执行的任务',
                         '/new': '创建空白记忆的新线程',
+                        '/token-budget': '查看或修改上下文 Token 预算',
                         '/exit': '保存记忆并休眠退出',
                         '/help': '查看所有可用快捷命令'
                     }
@@ -313,7 +452,6 @@ async def async_main():
             slash_completer = SlashCommandCompleter()
 
             prompt_session = PromptSession(
-                bottom_toolbar=get_bottom_toolbar,
                 style=custom_style,
                 erase_when_done=True,
                 reserve_space_for_menu=len(slash_completer.commands),
@@ -322,18 +460,6 @@ async def async_main():
                 completer=slash_completer,
                 complete_while_typing=True
             )
-
-            async def redraw_timer():
-                while True:
-                    await redraw_event.wait()
-                    while spinner.is_spinning:
-                        try:
-                            get_app().invalidate()
-                        except Exception:
-                            pass
-                        await asyncio.sleep(0.08)
-
-            redraw_task = asyncio.create_task(redraw_timer())
 
             while True:
                 try:
@@ -348,7 +474,15 @@ async def async_main():
 
                     # 本地命令拦截
                     if user_input.startswith("/"):
-                        cmd = user_input.lower()
+                        command_name, _, command_argument = user_input.partition(
+                            " "
+                        )
+                        if command_name.lower() == "/token-budget":
+                            cmd = command_name.lower()
+                            cmd_arg = command_argument.strip().lower()
+                        else:
+                            cmd = user_input.lower()
+                            cmd_arg = ""
                         if cmd in ["/exit", "/quit"]:
                             cprint("  \033[38;5;141m✦ 记忆已固化，OmniClaw 进入休眠。\033[0m")
                             await task_queue.put("/exit")
@@ -361,6 +495,51 @@ async def async_main():
                             cancelled = await agent_session.cancel()
                             if not cancelled:
                                 cprint("  \033[38;5;242m✦ 当前没有运行中的任务。\033[0m\n")
+                            continue
+                        elif cmd == "/token-budget":
+                            if not cmd_arg:
+                                current_budget = config["configurable"][
+                                    "context_token_budget"
+                                ]
+                                cprint(
+                                    "  \033[38;5;250m✦ 当前上下文 Token 预算: "
+                                    f"{current_budget}\033[0m\n"
+                                )
+                                continue
+                            if (
+                                worker_busy.is_set()
+                                or agent_session.is_running
+                                or not task_queue.empty()
+                            ):
+                                cprint(
+                                    "  \033[38;5;214m✦ 当前仍有任务执行或排队，"
+                                    "请完成或取消后再修改上下文 Token 预算。\033[0m\n"
+                                )
+                                continue
+                            if cmd_arg == "reset":
+                                new_budget = startup_context_token_budget
+                            else:
+                                try:
+                                    new_budget = parse_context_token_budget(cmd_arg)
+                                except ValueError as exc:
+                                    cprint(
+                                        f"  \033[38;5;161m✦ {exc}"
+                                        " 用法: /token-budget <正整数|reset>。"
+                                        "\033[0m\n"
+                                    )
+                                    continue
+                            config["configurable"][
+                                "context_token_budget"
+                            ] = new_budget
+                            audit_logger.log_event(
+                                thread_id=config["configurable"]["thread_id"],
+                                event="context_token_budget_changed",
+                                token_budget=new_budget,
+                            )
+                            cprint(
+                                "  \033[38;5;141m✦ 上下文 Token 预算已设置为 "
+                                f"{new_budget}，从下一轮开始生效。\033[0m\n"
+                            )
                             continue
                         elif cmd == "/new":
                             if (
@@ -379,7 +558,12 @@ async def async_main():
                             )
                             thread_id = create_new_thread_id()
                             config = {
-                                "configurable": {"thread_id": thread_id},
+                                "configurable": {
+                                    "thread_id": thread_id,
+                                    "context_token_budget": config[
+                                        "configurable"
+                                    ]["context_token_budget"],
+                                },
                                 "recursion_limit": 30,
                             }
                             agent_session = AgentSession(app, config)
@@ -396,8 +580,10 @@ async def async_main():
                         elif cmd == "/help":
                             cprint("  \033[38;5;250m✦ 可用快捷命令:\033[0m")
                             cprint("    \033[38;5;75m/clear\033[0m : 清空当前屏幕显示 (不清除记忆上下文)")
-                            cprint("    \033[38;5;75m/cancel\033[0m: 取消当前正在执行的任务")
+                            cprint("    \033[38;5;75m/cancel\033[0m: 取消当前正在执行的任务；流式输出期间可按 Ctrl+C")
                             cprint("    \033[38;5;75m/new  \033[0m : 创建空白对话记忆的新线程")
+                            cprint("    \033[38;5;75m/token-budget\033[0m: 查看当前上下文 Token 预算")
+                            cprint("    \033[38;5;75m/token-budget <正整数|reset>\033[0m: 修改或重置预算")
                             cprint("    \033[38;5;75m/exit \033[0m : 保存记忆并退出程序")
                             cprint("    \033[38;5;75m/help \033[0m : 显示此帮助信息\n")
                             continue
@@ -422,22 +608,18 @@ async def async_main():
                     cprint("\n  \033[38;5;141m✦ 强制中断，OmniClaw 进入休眠。\033[0m")
                     await task_queue.put("/exit")
                     break
-
-            redraw_task.cancel()
-
-        with patch_stdout():
-            worker = asyncio.create_task(agent_worker())
-            heartbeat_worker = asyncio.create_task(pacemaker_loop(task_queue))
-            await user_input_loop()
-            await task_queue.join()
-            worker.cancel()
-            heartbeat_worker.cancel()
-            current_thread_id = config["configurable"]["thread_id"]
-            audit_logger.log_event(
-                thread_id=current_thread_id,
-                event="runtime_stopped",
-                reason="exit",
-            )
+        worker = asyncio.create_task(agent_worker())
+        heartbeat_worker = asyncio.create_task(pacemaker_loop(task_queue))
+        await user_input_loop()
+        await task_queue.join()
+        worker.cancel()
+        heartbeat_worker.cancel()
+        current_thread_id = config["configurable"]["thread_id"]
+        audit_logger.log_event(
+            thread_id=current_thread_id,
+            event="runtime_stopped",
+            reason="exit",
+        )
 
 def main():
     try:

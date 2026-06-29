@@ -5,8 +5,8 @@ Covers: heartbeat event handling, bulk delete refusal, multi-step tool
 calls, context trimming with tool messages, and agent→tools→agent loop.
 """
 import asyncio
-from unittest.mock import patch, MagicMock, AsyncMock
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+from unittest.mock import patch, MagicMock
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 
 from omniclaw.core.agent import (
@@ -212,12 +212,15 @@ class TestSingleAgentToolCalling:
             tool_messages = [m for m in state["messages"] if isinstance(m, ToolMessage)]
             assert len(tool_messages) == 0
 
-    def test_async_agent_uses_model_ainvoke(self):
+    def test_async_agent_uses_model_astream(self):
         with patch("omniclaw.core.agent.get_provider") as mock_provider:
             mock_llm = MagicMock()
-            mock_llm.ainvoke = AsyncMock(
-                return_value=AIMessage(content="async response")
-            )
+
+            async def stream_response(_messages):
+                yield AIMessageChunk(content="async ")
+                yield AIMessageChunk(content="response")
+
+            mock_llm.astream = stream_response
             mock_llm.bind_tools.return_value = mock_llm
             mock_provider.return_value = mock_llm
 
@@ -231,7 +234,102 @@ class TestSingleAgentToolCalling:
             }))
 
             assert state["messages"][-1].content == "async response"
-            mock_llm.ainvoke.assert_awaited()
+
+    def test_app_astream_emits_chunks_before_complete_update(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+
+            async def stream_response(_messages):
+                yield AIMessageChunk(content="逐")
+                yield AIMessageChunk(content="块")
+
+            mock_llm.astream = stream_response
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_provider.return_value = mock_llm
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+
+            async def run():
+                return [update async for update in app.astream({
+                    "messages": [HumanMessage(content="hello")],
+                    "summary": "",
+                })]
+
+            updates = asyncio.run(run())
+
+        assert updates[:2] == [
+            {"agent_stream": {
+                "type": "message_delta",
+                "content": "逐",
+            }},
+            {"agent_stream": {
+                "type": "message_delta",
+                "content": "块",
+            }},
+        ]
+        assert updates[-1]["agent"]["messages"][-1].content == "逐块"
+
+    def test_protocol_recovery_resets_stream_before_recovered_answer(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+            calls = 0
+
+            async def stream_response(_messages):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    yield AIMessageChunk(content="<tool_call>")
+                else:
+                    yield AIMessageChunk(content="恢复答案")
+
+            mock_llm.astream = stream_response
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_provider.return_value = mock_llm
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+
+            async def run():
+                return [update async for update in app.astream({
+                    "messages": [HumanMessage(content="hello")],
+                    "summary": "",
+                })]
+
+            updates = asyncio.run(run())
+
+        assert {"agent_stream": {"type": "message_reset"}} in updates
+        assert updates[-1]["agent"]["messages"][-1].content == "恢复答案"
+
+    def test_stream_error_resets_partial_output_to_error_message(self):
+        with patch("omniclaw.core.agent.get_provider") as mock_provider:
+            mock_llm = MagicMock()
+
+            async def stream_response(_messages):
+                yield AIMessageChunk(content="半段")
+                raise RuntimeError("stream broken")
+
+            mock_llm.astream = stream_response
+            mock_llm.bind_tools.return_value = mock_llm
+            mock_provider.return_value = mock_llm
+            app = create_agent_app(
+                provider_name="openai",
+                model_name="gpt-4o-mini",
+            )
+
+            async def run():
+                return [update async for update in app.astream({
+                    "messages": [HumanMessage(content="hello")],
+                    "summary": "",
+                })]
+
+            updates = asyncio.run(run())
+
+        assert {"agent_stream": {"type": "message_reset"}} in updates
+        final_content = updates[-1]["agent"]["messages"][-1].content
+        assert final_content == "引擎内部错误，请重试。（stream broken）"
 
 
 class TestToolBudgets:

@@ -1,7 +1,7 @@
 <h1 align="center">🦞 OmniClaw</h1>
 
 <p align="center">
-  <strong>基于 LangGraph 的本地单智能体 AI 工作台</strong><br>
+  <strong>基于手写 Agent Loop 的本地单智能体 AI 工作台</strong><br>
   <sub>让大模型在可控边界内使用文件、命令、长期记忆、动态技能与定时任务</sub>
 </p>
 
@@ -16,11 +16,11 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/LangGraph-Single%20Agent-1C3C3C?logo=langchain&logoColor=white" alt="LangGraph Single Agent">
+  <img src="https://img.shields.io/badge/Runtime-Manual%20Agent%20Loop-1C3C3C?logo=langchain&logoColor=white" alt="Manual Agent Loop">
   <img src="https://img.shields.io/badge/Interface-Terminal-24292F?logo=gnometerminal&logoColor=white" alt="Terminal Interface">
   <img src="https://img.shields.io/badge/Storage-SQLite-003B57?logo=sqlite&logoColor=white" alt="SQLite">
   <img src="https://img.shields.io/badge/Safety-Policy%20Guard-7C3AED" alt="Policy Guard">
-  <img src="https://img.shields.io/badge/Tests-240%20passed-brightgreen" alt="240 tests passed">
+  <img src="https://img.shields.io/badge/Tests-242%20passed-brightgreen" alt="242 tests passed">
 </p>
 
 ## 🎯 项目定位
@@ -34,7 +34,7 @@ OmniClaw 是一个终端原生的本地 AI Agent 运行框架。系统采用标�
 - **单智能体工具循环**：减少路由调用、状态分叉和多 Agent 协作开销。
 - **分层记忆**：近期完整轮次、增量摘要、长期用户画像各自承担不同职责。
 - **确定性安全边界**：高风险意图、命令策略、路径校验和执行后端逐层拦截。
-- **持久化运行**：SQLite checkpoint、定时任务、线程切换和进程状态可以跨会话保留。
+- **持久化运行**：SQLite state store、定时任务、线程切换和进程状态可以跨会话保留。
 - **动态技能**：只注册技能元数据，使用时再加载完整说明和结构化清单。
 - **可观测性**：模型输入、工具调用、工具结果和生命周期事件写入 JSONL 审计日志。
 
@@ -52,7 +52,7 @@ OmniClaw 不试图解释 LLM 的内部推理过程，而是把模型外部的执
 这使系统具备清晰的工程边界：
 
 - **可观测**：每次模型输入、工具调用、工具结果和生命周期事件写入 JSONL 审计日志。
-- **可测试**：Agent 图、工具策略、路径沙盒、上下文裁剪和任务调度都有单元测试覆盖。
+- **可测试**：Agent loop、工具策略、路径沙盒、上下文裁剪和任务调度都有单元测试覆盖。
 - **可回滚**：取消或异常时回滚当前轮次新增消息，避免污染后续上下文。
 - **可控**：高风险命令、路径越界、SSRF 和工具调用超预算由确定性策略拦截。
 
@@ -62,13 +62,13 @@ OmniClaw 不试图解释 LLM 的内部推理过程，而是把模型外部的执
 
 | 能力 | 当前实现 |
 | --- | --- |
-| Agent 运行时 | LangGraph 单智能体 `agent <-> tools` 循环 |
+| Agent 运行时 | 手写单智能体 `agent <-> tools` 循环 |
 | 白盒治理 | 模型外部行为可观测、可测试、可回滚、可审计 |
 | 本地文件 | 限定在 `workspace/office/`，支持读取、写入、目录浏览和写前备份 |
 | 命令执行 | 静态策略分级，`shell=False`，参数数组执行 |
 | 网络读取 | 仅允许公网 HTTPS 文本，阻断本机、内网和保留地址 |
 | 上下文管理 | Token Budget、完整轮次裁剪、增量摘要、超大结果转存 |
-| 长期记忆 | 独立用户画像文件与 SQLite 对话 checkpoint |
+| 长期记忆 | 独立用户画像文件与 SQLite 对话状态 |
 | 定时任务 | 单次、每小时、每天和每周任务，SQLite 事务存储 |
 | 技能系统 | Markdown 元数据懒加载与 `skill.json` 结构化执行 |
 | 运行控制 | 异步模型/工具调用、超时、取消、异常轮次回滚 |
@@ -147,9 +147,16 @@ omniclaw run
 | `/help` | 查看快捷命令 |
 | `/clear` | 清空终端显示，不删除持久化状态 |
 | `/new` | 创建新对话线程，继续共享画像、文件和定时任务 |
-| `/cancel` | 取消当前模型或工具执行 |
+| `/cancel` | 取消当前模型或工具执行；流式输出期间可按 `Ctrl+C` |
+| `/token-budget` | 查看当前上下文 Token 预算 |
+| `/token-budget <正整数\|reset>` | 修改后续轮次预算，或恢复启动配置 |
 | `/exit` | 退出当前会话 |
 | `Esc` + `Enter` | 输入换行 |
+
+`/token-budget` 修改的是发送给模型的历史消息预算，不等于模型的完整上下文窗口。
+设置在当前进程内生效并跨 `/new` 保留；重启后重新读取
+`OMNICLAW_CONTEXT_TOKEN_BUDGET`。运行时还会根据模型总窗口扣除系统提示词、
+工具 schema、输出预留和安全余量；总窗口由 `OMNICLAW_MODEL_CONTEXT_WINDOW` 配置。
 
 在另一个终端查看实时审计事件：
 
@@ -168,14 +175,14 @@ OmniClaw 当前只有一个负责推理的 Agent 节点。工具、记忆、安�
 ```mermaid
 flowchart LR
     U["终端 REPL"] --> Q["异步输入队列"]
-    Q --> A["LangGraph 单智能体"]
-    A -->|"调用工具"| T["ToolNode"]
+    Q --> A["手写 Agent Loop"]
+    A -->|"调用工具"| T["ToolExecutor"]
     T --> A
     A -->|"最终回复"| U
 
     A --- C["上下文管理"]
     A --- P["用户画像"]
-    A --- S["SQLite Checkpoint"]
+    A --- S["SQLite State Store"]
     T --- F["文件与命令工具"]
     T --- H["定时任务"]
     T --- K["动态技能"]
@@ -187,8 +194,8 @@ flowchart LR
 1. REPL 将用户输入写入异步队列，`AgentSession` 创建本轮运行任务。
 2. Agent 先处理内部提醒事件、高风险批量删除意图和上下文预算。
 3. 模型从 13 个默认工具、动态技能和调用方自定义工具中选择能力。
-4. `ToolNode` 执行工具并返回结果，Agent 按需继续下一轮工具调用。
-5. 无工具调用时输出最终回复，消息与摘要由 SQLite checkpoint 持久化。
+4. 手写 `ToolExecutor` 在执行前完成预算、重复抓取和安全拦截，再返回工具结果。
+5. 无工具调用时输出最终回复，消息与摘要由 SQLite state store 持久化。
 6. 取消或异常时回滚本轮新增消息，避免污染后续会话状态。
 
 选择单智能体架构的原因：
@@ -197,7 +204,7 @@ flowchart LR
 - 避免路由 JSON 不稳定导致任务进入错误 Worker。
 - 所有工具只需在一个注册表中维护。
 - 自定义工具能够直接进入模型的 `bind_tools`。
-- LangGraph 图拓扑简单，测试、取消和状态恢复更容易验证。
+- 手写 loop 让工具执行前审批、预算治理、取消和状态恢复更容易验证。
 
 详细设计见 [当前系统架构](docs/architecture/architecture.md)。
 
@@ -216,7 +223,7 @@ flowchart LR
     K --> N["下一次模型输入"]
     S --> N
     P["长期用户画像"] --> N
-    D["SQLite Checkpoint"] <--> H
+    D["SQLite State Store"] <--> H
     X["超大工具结果"] --> F["Artifact 文件"]
     F --> N
 ```
@@ -226,7 +233,7 @@ flowchart LR
 | 近期完整轮次 | 保留最近的 `HumanMessage -> AIMessage -> ToolMessage` 链，不拆散工具调用 |
 | 增量摘要 | 将较早任务、已完成步骤、关键决策和下一步动作融合进现有摘要 |
 | 用户画像 | 保存稳定偏好和背景信息，不与短期任务摘要混在一起 |
-| SQLite checkpoint | 保存消息、摘要和线程状态，进程重启后可以恢复 |
+| SQLite state store | 保存消息、摘要和线程状态，进程重启后可以恢复 |
 | Artifact | 工具结果超过默认 6,000 字符时保存完整原文，上下文只保留预览和路径 |
 
 默认上下文预算为 `12,000` Token。优先使用 `tiktoken` 估算；不可用时回退到字符启发式。
@@ -432,7 +439,10 @@ OmniClaw
 | `OMNICLAW_WORKSPACE` | `<project>/workspace` | 状态、记忆、任务和文件根目录 |
 | `OMNICLAW_LANG` | `zh` | Agent 提示语言，支持 `zh`、`en` |
 | `OMNICLAW_EXECUTION_BACKEND` | `local` | `local` 或 `docker` |
-| `OMNICLAW_CONTEXT_TOKEN_BUDGET` | `12000` | 历史消息 Token 预算 |
+| `OMNICLAW_CONTEXT_TOKEN_BUDGET` | `12000` | 启动时的历史消息 Token 预算；运行中可用 `/token-budget` 修改 |
+| `OMNICLAW_MODEL_CONTEXT_WINDOW` | `65536` | 模型完整上下文窗口，用于请求硬包络校验 |
+| `OMNICLAW_CONTEXT_OUTPUT_RESERVE_TOKENS` | `1024` | 为模型输出预留的 Token |
+| `OMNICLAW_CONTEXT_SAFETY_MARGIN_PERCENT` | `10` | 完整上下文窗口的安全余量百分比 |
 | `OMNICLAW_MAX_TOOL_CALLS_PER_TURN` | `5` | 每轮工具调用次数硬上限 |
 | `OMNICLAW_MAX_HTTPS_FETCHES_PER_TURN` | `3` | 每轮 HTTPS 抓取硬上限 |
 | `OMNICLAW_TOOL_BUDGET_UNITS` | `8` | 每轮加权工具预算 |
@@ -511,10 +521,10 @@ python -m pytest tests/ -q
 当前测试基线：
 
 ```text
-240 passed
+242 passed
 ```
 
-测试覆盖 Agent 图结构、异步运行时、上下文裁剪、Artifact、任务调度、Provider、
+测试覆盖 Agent loop 结构、异步运行时、上下文裁剪、Artifact、任务调度、Provider、
 动态技能、路径沙盒、命令策略、执行后端、线程状态和 Monitor。
 
 ## 📁 项目结构

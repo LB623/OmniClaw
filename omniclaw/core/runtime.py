@@ -16,6 +16,10 @@ _BUDGET_BLOCK_REASONS = {
 
 class RuntimeEventType(str, Enum):
     TURN_STARTED = "turn_started"
+    MESSAGE_STARTED = "message_started"
+    MESSAGE_DELTA = "message_delta"
+    MESSAGE_RESET = "message_reset"
+    MESSAGE_FINISHED = "message_finished"
     TOOL_STARTED = "tool_started"
     TOOL_FINISHED = "tool_finished"
     MESSAGE = "message"
@@ -31,7 +35,7 @@ class RuntimeEvent:
 
 
 class AgentSession:
-    """封装 LangGraph 会话、事件协议、取消和失败回滚。"""
+    """封装手写 Agent 会话、事件协议、取消和失败回滚。"""
 
     def __init__(self, app, config: dict):
         self._app = app
@@ -83,6 +87,8 @@ class AgentSession:
     ) -> None:
         existing_ids = await self._existing_message_ids()
         shown_message_ids: set[str] = set()
+        stream_active = False
+        streamed_content = ""
         input_message = (
             user_input
             if isinstance(user_input, HumanMessage)
@@ -96,11 +102,47 @@ class AgentSession:
                 stream_mode="updates",
             ):
                 for node_name, node_data in update.items():
+                    if node_name == "agent_stream":
+                        event_type = node_data.get("type")
+                        if event_type == "message_reset":
+                            streamed_content = ""
+                            if stream_active:
+                                await queue.put(RuntimeEvent(
+                                    RuntimeEventType.MESSAGE_RESET,
+                                ))
+                            continue
+                        if event_type != "message_delta":
+                            continue
+                        content = str(node_data.get("content", "") or "")
+                        if not content:
+                            continue
+                        if not stream_active:
+                            stream_active = True
+                            await queue.put(RuntimeEvent(
+                                RuntimeEventType.MESSAGE_STARTED,
+                            ))
+                        streamed_content += content
+                        await queue.put(RuntimeEvent(
+                            RuntimeEventType.MESSAGE_DELTA,
+                            {"content": content},
+                        ))
+                        continue
+
                     messages = node_data.get("messages", [])
                     if node_name == "agent":
                         for message in messages:
                             tool_calls = getattr(message, "tool_calls", None)
                             if tool_calls:
+                                if stream_active:
+                                    await queue.put(RuntimeEvent(
+                                        RuntimeEventType.MESSAGE_FINISHED,
+                                        {
+                                            "content": streamed_content,
+                                            "tool_call": True,
+                                        },
+                                    ))
+                                    stream_active = False
+                                    streamed_content = ""
                                 for tool_call in tool_calls:
                                     await queue.put(RuntimeEvent(
                                         RuntimeEventType.TOOL_STARTED,
@@ -120,6 +162,17 @@ class AgentSession:
                                 continue
                             if message_id:
                                 shown_message_ids.add(message_id)
+                            if stream_active:
+                                await queue.put(RuntimeEvent(
+                                    RuntimeEventType.MESSAGE_FINISHED,
+                                    {
+                                        "content": str(content),
+                                        "tool_call": False,
+                                    },
+                                ))
+                                stream_active = False
+                                streamed_content = ""
+                                continue
                             await queue.put(RuntimeEvent(
                                 RuntimeEventType.MESSAGE,
                                 {"content": str(content)},
@@ -164,9 +217,19 @@ class AgentSession:
                                 },
                             ))
         except asyncio.CancelledError:
+            if stream_active:
+                await queue.put(RuntimeEvent(
+                    RuntimeEventType.MESSAGE_FINISHED,
+                    {"content": streamed_content, "interrupted": True},
+                ))
             await self._rollback(existing_ids)
             await queue.put(RuntimeEvent(RuntimeEventType.TURN_CANCELLED))
         except Exception as exc:
+            if stream_active:
+                await queue.put(RuntimeEvent(
+                    RuntimeEventType.MESSAGE_FINISHED,
+                    {"content": streamed_content, "interrupted": True},
+                ))
             await self._rollback(existing_ids)
             await queue.put(RuntimeEvent(
                 RuntimeEventType.ERROR,
